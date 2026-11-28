@@ -396,3 +396,301 @@ routes contains {
     h_c2.abort();
     h_d1.abort();
 }
+
+fn make_route_free_node(
+    callsign: &str,
+    node_id: &str,
+    grpc_port: Option<u16>,
+    web_port: u16,
+    tcp_port: u16,
+    peers: Vec<String>,
+) -> HamConfig {
+    HamConfig {
+        callsign: Some(callsign.to_string()),
+        node_id: node_id.to_string(),
+        storage: StorageConfig {
+            in_memory: true,
+            ..Default::default()
+        },
+        grpc: match grpc_port {
+            Some(p) => GrpcConfig {
+                enabled: true,
+                address: format!("127.0.0.1:{p}").parse().expect("grpc addr"),
+                ..Default::default()
+            },
+            None => GrpcConfig {
+                enabled: false,
+                ..Default::default()
+            },
+        },
+        web: Some(WebConfig {
+            address: format!("127.0.0.1:{web_port}").parse().expect("web addr"),
+            ..Default::default()
+        }),
+        clas: vec![ClaConfig {
+            name: format!("tcpcl-{}", callsign.to_ascii_lowercase()),
+            cla_type: ClaType::TcpClv4(Tcpclv4HamConfig {
+                address: Some(format!("127.0.0.1:{tcp_port}").parse().expect("tcp addr")),
+                listeners: None,
+                require_tls: Some(false),
+                peers: (!peers.is_empty()).then_some(peers),
+                segment_mru: None,
+                transfer_mru: None,
+            }),
+            policy: None,
+            schedule: None,
+            aliases: Vec::new(),
+        }],
+        routes: vec![],
+        rego_routing: None,
+        ..Default::default()
+    }
+}
+
+async fn wait_for_tcp(port: u16) {
+    let addr = format!("127.0.0.1:{port}");
+    for _ in 0..50 {
+        if tokio::net::TcpStream::connect(&addr).await.is_ok() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("timed out waiting for {addr}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_aprs_directed_then_spray_and_wait_ending_discovery_route_free() {
+    // Route-free topology using default policies/routing.rego:
+    //   STATA -> STATB -> (STATX dead-end, STATC)
+    //   STATC -> (STATD1 dead-end, STATD2 -> STATE)
+    let grpc_a = alloc_port();
+    let grpc_e = alloc_port();
+
+    let web_a = alloc_port();
+    let web_b = alloc_port();
+    let web_x = alloc_port();
+    let web_c = alloc_port();
+    let web_d1 = alloc_port();
+    let web_d2 = alloc_port();
+    let web_e = alloc_port();
+
+    let tcp_a = alloc_port();
+    let tcp_b = alloc_port();
+    let tcp_x = alloc_port();
+    let tcp_c = alloc_port();
+    let tcp_d1 = alloc_port();
+    let tcp_d2 = alloc_port();
+    let tcp_e = alloc_port();
+
+    let cfg_e = make_route_free_node("STATE", "dtn://state/", Some(grpc_e), web_e, tcp_e, vec![]);
+    let cfg_d1 = make_route_free_node("STATD1", "dtn://statd1/", None, web_d1, tcp_d1, vec![]);
+    let cfg_d2 = make_route_free_node(
+        "STATD2",
+        "dtn://statd2/",
+        None,
+        web_d2,
+        tcp_d2,
+        vec![format!("127.0.0.1:{tcp_e}")],
+    );
+    let cfg_c = make_route_free_node(
+        "STATC",
+        "dtn://statc/",
+        None,
+        web_c,
+        tcp_c,
+        vec![format!("127.0.0.1:{tcp_d1}"), format!("127.0.0.1:{tcp_d2}")],
+    );
+    let cfg_x = make_route_free_node("STATX", "dtn://statx/", None, web_x, tcp_x, vec![]);
+    let cfg_b = make_route_free_node(
+        "STATB",
+        "dtn://statb/",
+        None,
+        web_b,
+        tcp_b,
+        vec![format!("127.0.0.1:{tcp_x}"), format!("127.0.0.1:{tcp_c}")],
+    );
+    let cfg_a = make_route_free_node(
+        "STATA",
+        "dtn://stata/",
+        Some(grpc_a),
+        web_a,
+        tcp_a,
+        vec![format!("127.0.0.1:{tcp_b}")],
+    );
+
+    let srv_e = HamServer::new(cfg_e).await.expect("srv_e");
+    let bpa_e = srv_e.bpa();
+    let srv_d1 = HamServer::new(cfg_d1).await.expect("srv_d1");
+    let bpa_d1 = srv_d1.bpa();
+    let srv_d2 = HamServer::new(cfg_d2).await.expect("srv_d2");
+    let bpa_d2 = srv_d2.bpa();
+    let srv_c = HamServer::new(cfg_c).await.expect("srv_c");
+    let bpa_c = srv_c.bpa();
+    let srv_x = HamServer::new(cfg_x).await.expect("srv_x");
+    let bpa_x = srv_x.bpa();
+    let srv_b = HamServer::new(cfg_b).await.expect("srv_b");
+    let bpa_b = srv_b.bpa();
+    let srv_a = HamServer::new(cfg_a).await.expect("srv_a");
+    let bpa_a = srv_a.bpa();
+
+    let h_e = tokio::spawn(async move { srv_e.run().await });
+    wait_for_tcp(tcp_e).await;
+    let h_d1 = tokio::spawn(async move { srv_d1.run().await });
+    wait_for_tcp(tcp_d1).await;
+    let h_d2 = tokio::spawn(async move { srv_d2.run().await });
+    wait_for_tcp(tcp_d2).await;
+    let h_c = tokio::spawn(async move { srv_c.run().await });
+    wait_for_tcp(tcp_c).await;
+    let h_x = tokio::spawn(async move { srv_x.run().await });
+    wait_for_tcp(tcp_x).await;
+    let h_b = tokio::spawn(async move { srv_b.run().await });
+    wait_for_tcp(tcp_b).await;
+    let h_a = tokio::spawn(async move { srv_a.run().await });
+    wait_for_tcp(tcp_a).await;
+
+    wait_for_tcp(grpc_a).await;
+    wait_for_tcp(grpc_e).await;
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+
+    let temp_home = tempfile::tempdir().expect("tempdir");
+
+    // Sub-check 1: dtnsend + dtnprint -v
+    let mut dtnprint_child = AsyncCommand::new(env!("CARGO_BIN_EXE_dtnprint"))
+        .env("HOME", temp_home.path())
+        .args(["-p", &grpc_e.to_string(), "-s", "incoming", "-v"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn dtnprint");
+
+    let stdout_pipe = dtnprint_child.stdout.take().expect("dtnprint stdout");
+    let mut stderr_pipe = dtnprint_child.stderr.take().expect("dtnprint stderr");
+
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    let payload = "Directed APRS then SnW discovery";
+    let mut send_child = Command::new(env!("CARGO_BIN_EXE_dtnsend"))
+        .env("HOME", temp_home.path())
+        .args([
+            "-p",
+            &grpc_a.to_string(),
+            "-s",
+            "dtn://stata/sender",
+            "-r",
+            "dtn://state/incoming",
+            "--aprs-path",
+            "STATB,STATC",
+            "--spray-quota",
+            "8",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn dtnsend");
+    send_child
+        .stdin
+        .take()
+        .expect("dtnsend stdin")
+        .write_all(payload.as_bytes())
+        .expect("write payload");
+    let send_out = send_child.wait_with_output().expect("wait dtnsend");
+    assert!(
+        send_out.status.success(),
+        "dtnsend failed: {}",
+        String::from_utf8_lossy(&send_out.stderr)
+    );
+
+    let mut reader = BufReader::new(stdout_pipe);
+    let mut stdout_str = String::new();
+    let _ = tokio::time::timeout(Duration::from_secs(8), async {
+        let mut line = String::new();
+        while !stdout_str.contains(payload) {
+            line.clear();
+            let n = reader.read_line(&mut line).await.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            stdout_str.push_str(&line);
+        }
+    })
+    .await;
+
+    let _ = dtnprint_child.kill().await;
+    let _ = dtnprint_child.wait().await;
+    let mut stderr_str = String::new();
+    let _ = stderr_pipe.read_to_string(&mut stderr_str).await;
+
+    assert!(
+        stdout_str.contains(payload),
+        "STATE missing payload: stdout={stdout_str:?}, stderr={stderr_str:?}"
+    );
+    assert!(
+        stdout_str.contains("APRS-Path: STATB*,STATC*"),
+        "expected exhausted APRS-Path in dtnprint output:\n{stdout_str}"
+    );
+    assert!(
+        stdout_str.contains("Spray-Permit: 2") || stdout_str.contains("Spray-Permit: 4"),
+        "expected binary SnW split (2 or 4) from L=8 in dtnprint output:\n{stdout_str}"
+    );
+    assert!(
+        stdout_str.contains(
+            "TREB-Trace (4 hops): dtn://stata/ -> dtn://statb/ -> dtn://statc/ -> dtn://statd2/"
+        ),
+        "expected 4-hop TREB trace in dtnprint output:\n{stdout_str}"
+    );
+
+    // Sub-check 2: dtnping round-trip with TREB traceback
+    let ping_out = Command::new(env!("CARGO_BIN_EXE_dtnping"))
+        .env("HOME", temp_home.path())
+        .args([
+            "-p",
+            &grpc_a.to_string(),
+            "-c",
+            "1",
+            "-W",
+            "10s",
+            "dtn://state/echo",
+            "--aprs-path",
+            "STATB,STATC",
+            "--spray-quota",
+            "8",
+        ])
+        .output()
+        .expect("run dtnping");
+
+    let ping_stdout = String::from_utf8_lossy(&ping_out.stdout).into_owned();
+    let ping_stderr = String::from_utf8_lossy(&ping_out.stderr).into_owned();
+    assert!(
+        ping_out.status.success(),
+        "dtnping failed:\nstdout:\n{ping_stdout}\nstderr:\n{ping_stderr}"
+    );
+    assert!(
+        ping_stdout.contains("Reply from dtn://state/echo: seq=0"),
+        "expected reply from dtn://state/echo:\n{ping_stdout}\nstderr:\n{ping_stderr}"
+    );
+    assert!(
+        ping_stdout.contains("1 received, 0.0% loss"),
+        "expected 0.0% loss:\n{ping_stdout}"
+    );
+    assert!(
+        ping_stdout
+            .contains("  treb: dtn://state/ -> dtn://statd2/ -> dtn://statc/ -> dtn://statb/"),
+        "expected TREB traceback in dtnping output:\n{ping_stdout}"
+    );
+
+    bpa_a.shutdown().await;
+    bpa_b.shutdown().await;
+    bpa_x.shutdown().await;
+    bpa_c.shutdown().await;
+    bpa_d1.shutdown().await;
+    bpa_d2.shutdown().await;
+    bpa_e.shutdown().await;
+    h_a.abort();
+    h_b.abort();
+    h_x.abort();
+    h_c.abort();
+    h_d1.abort();
+    h_d2.abort();
+    h_e.abort();
+}
