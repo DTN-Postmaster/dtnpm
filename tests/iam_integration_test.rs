@@ -1,5 +1,7 @@
 #![cfg(all(feature = "node", feature = "cli"))]
 
+mod common;
+
 use std::process::Command;
 
 use dtnpm::{HamConfig, HamServer, InternalStorage, NoopSenderCla};
@@ -177,9 +179,7 @@ async fn test_ham_server_grpc_gateway_and_uds_registration() {
     };
 
     let server = HamServer::new(cfg).await.unwrap();
-    let server_task = tokio::spawn(async move {
-        let _ = server.run().await;
-    });
+    let server_task = common::RunningHamServer::spawn(server);
 
     // Wait briefly for gateway TCP + UDS socket initialization
     let endpoint = format!("http://127.0.0.1:{grpc_port}");
@@ -248,5 +248,5 @@ async fn test_ham_server_grpc_gateway_and_uds_registration() {
         .expect("UDS register_cla must succeed without token");
     assert!(!node_ids_uds.is_empty());
 
-    server_task.abort();
+    server_task.shutdown().await;
 }

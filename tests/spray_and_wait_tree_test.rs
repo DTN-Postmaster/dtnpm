@@ -1,5 +1,7 @@
 #![cfg(all(feature = "node", feature = "mod-rego-routing"))]
 
+mod common;
+
 use std::io::Write;
 use std::net::TcpListener;
 use std::process::{Command, Stdio};
@@ -149,34 +151,32 @@ routes contains {
     );
 
     let srv5 = HamServer::new(cfg5).await.expect("srv5");
-    let bpa5 = srv5.bpa();
-    let h5 = tokio::spawn(async move { srv5.run().await });
+    let h5 = common::RunningHamServer::spawn(srv5);
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     let srv3 = HamServer::new(cfg3).await.expect("srv3");
-    let bpa3 = srv3.bpa();
-    let h3 = tokio::spawn(async move { srv3.run().await });
+    let h3 = common::RunningHamServer::spawn(srv3);
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     let srv4 = HamServer::new(cfg4).await.expect("srv4");
-    let bpa4 = srv4.bpa();
-    let h4 = tokio::spawn(async move { srv4.run().await });
+    let h4 = common::RunningHamServer::spawn(srv4);
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     let srv2 = HamServer::new(cfg2).await.expect("srv2");
-    let bpa2 = srv2.bpa();
-    let h2 = tokio::spawn(async move { srv2.run().await });
+    let h2 = common::RunningHamServer::spawn(srv2);
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     let srv1 = HamServer::new(cfg1).await.expect("srv1");
-    let bpa1 = srv1.bpa();
-    let h1 = tokio::spawn(async move { srv1.run().await });
+    let h1 = common::RunningHamServer::spawn(srv1);
 
     // Wait for TCPCLv4 tree links and gRPC servers to settle.
     tokio::time::sleep(Duration::from_millis(800)).await;
 
+    let temp_home = tempfile::tempdir().expect("tempdir");
+
     // Start dtnprint on final station (node5) and wait until it is actively listening.
     let mut dtnprint_child = AsyncCommand::new(env!("CARGO_BIN_EXE_dtnprint"))
+        .env("HOME", temp_home.path())
         .args(["-p", &grpc5.to_string(), "-s", "incoming", "-v"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -203,6 +203,7 @@ routes contains {
     // Send bundle from node1 via dtnsend with --spray-copies 8
     let payload = "Hello Spray-and-Wait 5-node tree!";
     let mut dtnsend_child = Command::new(env!("CARGO_BIN_EXE_dtnsend"))
+        .env("HOME", temp_home.path())
         .args([
             "-p",
             &grpc1.to_string(),
@@ -278,14 +279,5 @@ routes contains {
         "dtnprint stderr must report remaining potential copies: stderr={stderr_str:?}"
     );
 
-    bpa1.shutdown().await;
-    bpa2.shutdown().await;
-    bpa3.shutdown().await;
-    bpa4.shutdown().await;
-    bpa5.shutdown().await;
-    h1.abort();
-    h2.abort();
-    h3.abort();
-    h4.abort();
-    h5.abort();
+    common::shutdown_all([h1, h2, h3, h4, h5]).await;
 }

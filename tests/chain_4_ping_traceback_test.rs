@@ -1,5 +1,7 @@
 #![cfg(all(feature = "node", feature = "mod-rego-routing", feature = "web-core"))]
 
+mod common;
+
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::Command;
@@ -168,13 +170,13 @@ async fn test_four_station_chain_route_free_ping_spray_and_aprs() {
     let srv_b = HamServer::new(cfg_b).await.expect("srv_b");
     let srv_a = HamServer::new(cfg_a).await.expect("srv_a");
 
-    let h_d = tokio::spawn(async move { srv_d.run().await });
+    let h_d = common::RunningHamServer::spawn(srv_d);
     wait_for_tcp(tcp_d).await;
-    let h_c = tokio::spawn(async move { srv_c.run().await });
+    let h_c = common::RunningHamServer::spawn(srv_c);
     wait_for_tcp(tcp_c).await;
-    let h_b = tokio::spawn(async move { srv_b.run().await });
+    let h_b = common::RunningHamServer::spawn(srv_b);
     wait_for_tcp(tcp_b).await;
-    let h_a = tokio::spawn(async move { srv_a.run().await });
+    let h_a = common::RunningHamServer::spawn(srv_a);
 
     wait_for_tcp(grpc_a).await;
     wait_for_tcp(grpc_b).await;
@@ -199,10 +201,7 @@ async fn test_four_station_chain_route_free_ping_spray_and_aprs() {
         &["--aprs-path", "STATB,STATC,STATD"],
     );
 
-    h_a.abort();
-    h_b.abort();
-    h_c.abort();
-    h_d.abort();
+    common::shutdown_all([h_a, h_b, h_c, h_d]).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -240,13 +239,13 @@ async fn test_four_station_chain_route_free_dtntrigger_reply() {
     let srv_b = HamServer::new(cfg_b).await.expect("srv_b");
     let srv_a = HamServer::new(cfg_a).await.expect("srv_a");
 
-    let h_d = tokio::spawn(async move { srv_d.run().await });
+    let h_d = common::RunningHamServer::spawn(srv_d);
     wait_for_tcp(tcp_d).await;
-    let h_c = tokio::spawn(async move { srv_c.run().await });
+    let h_c = common::RunningHamServer::spawn(srv_c);
     wait_for_tcp(tcp_c).await;
-    let h_b = tokio::spawn(async move { srv_b.run().await });
+    let h_b = common::RunningHamServer::spawn(srv_b);
     wait_for_tcp(tcp_b).await;
-    let h_a = tokio::spawn(async move { srv_a.run().await });
+    let h_a = common::RunningHamServer::spawn(srv_a);
 
     wait_for_tcp(grpc_a).await;
     wait_for_tcp(grpc_b).await;
@@ -351,10 +350,7 @@ async fn test_four_station_chain_route_free_dtntrigger_reply() {
 
     let _ = dtnprint_child.kill().await;
     let _ = trigger_child.kill().await;
-    h_a.abort();
-    h_b.abort();
-    h_c.abort();
-    h_d.abort();
+    common::shutdown_all([h_a, h_b, h_c, h_d]).await;
 
     assert_eq!(
         captured

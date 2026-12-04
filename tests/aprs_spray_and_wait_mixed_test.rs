@@ -1,7 +1,10 @@
 #![cfg(all(feature = "node", feature = "mod-rego-routing", feature = "web-core"))]
 
+mod common;
+
 use std::io::Write;
 use std::net::TcpListener;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
@@ -121,7 +124,7 @@ routes contains {{
     )
 }
 
-fn send_bundle(grpc_port: u16, extra_args: &[&str], payload: &str) {
+fn send_bundle(grpc_port: u16, home: &Path, extra_args: &[&str], payload: &str) {
     let mut args = vec![
         "-p".to_string(),
         grpc_port.to_string(),
@@ -135,6 +138,7 @@ fn send_bundle(grpc_port: u16, extra_args: &[&str], payload: &str) {
     }
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_dtnsend"))
+        .env("HOME", home)
         .args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -261,38 +265,21 @@ routes contains {
         Some(a_concurrent_policy),
     );
 
-    let srv_d1 = HamServer::new(cfg_d1).await.expect("srv_d1");
-    let bpa_d1 = srv_d1.bpa();
-    let h_d1 = tokio::spawn(async move { srv_d1.run().await });
-
-    let srv_c1 = HamServer::new(cfg_c1).await.expect("srv_c1");
-    let bpa_c1 = srv_c1.bpa();
-    let h_c1 = tokio::spawn(async move { srv_c1.run().await });
-
-    let srv_c2 = HamServer::new(cfg_c2).await.expect("srv_c2");
-    let bpa_c2 = srv_c2.bpa();
-    let h_c2 = tokio::spawn(async move { srv_c2.run().await });
-
-    let srv_b1 = HamServer::new(cfg_b1).await.expect("srv_b1");
-    let bpa_b1 = srv_b1.bpa();
-    let h_b1 = tokio::spawn(async move { srv_b1.run().await });
-
-    let srv_b2 = HamServer::new(cfg_b2).await.expect("srv_b2");
-    let bpa_b2 = srv_b2.bpa();
-    let h_b2 = tokio::spawn(async move { srv_b2.run().await });
-
-    let srv_b3 = HamServer::new(cfg_b3).await.expect("srv_b3");
-    let bpa_b3 = srv_b3.bpa();
-    let h_b3 = tokio::spawn(async move { srv_b3.run().await });
-
-    let srv_a = HamServer::new(cfg_a).await.expect("srv_a");
-    let bpa_a = srv_a.bpa();
-    let h_a = tokio::spawn(async move { srv_a.run().await });
+    let srv_d1 = common::RunningHamServer::spawn(HamServer::new(cfg_d1).await.expect("srv_d1"));
+    let srv_c1 = common::RunningHamServer::spawn(HamServer::new(cfg_c1).await.expect("srv_c1"));
+    let srv_c2 = common::RunningHamServer::spawn(HamServer::new(cfg_c2).await.expect("srv_c2"));
+    let srv_b1 = common::RunningHamServer::spawn(HamServer::new(cfg_b1).await.expect("srv_b1"));
+    let srv_b2 = common::RunningHamServer::spawn(HamServer::new(cfg_b2).await.expect("srv_b2"));
+    let srv_b3 = common::RunningHamServer::spawn(HamServer::new(cfg_b3).await.expect("srv_b3"));
+    let srv_a = common::RunningHamServer::spawn(HamServer::new(cfg_a).await.expect("srv_a"));
 
     // Wait for TCPCLv4 links, RegoRoutingAgent reconciliation, and gRPC/HTTP servers.
     tokio::time::sleep(Duration::from_millis(800)).await;
 
+    let temp_home = tempfile::tempdir().expect("tempdir");
+
     let mut dtnprint_child = AsyncCommand::new(env!("CARGO_BIN_EXE_dtnprint"))
+        .env("HOME", temp_home.path())
         .args(["-p", &grpc_d1.to_string(), "-s", "incoming", "-v"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -307,15 +294,25 @@ routes contains {
     // Send all 3 bundles concurrently under the SAME static policy on A!
     // 1. Bundle 1: APRS via B2 -> C2 -> D1
     let p1 = "Bundle 1 APRS via B2";
-    send_bundle(grpc_a, &["--aprs-path", "dtn://b2/,dtn://c2/"], p1);
+    send_bundle(
+        grpc_a,
+        temp_home.path(),
+        &["--aprs-path", "dtn://b2/,dtn://c2/"],
+        p1,
+    );
 
     // 2. Bundle 2: APRS via B3 -> C2 -> D1
     let p2 = "Bundle 2 APRS via B3";
-    send_bundle(grpc_a, &["--aprs-path", "dtn://b3/,dtn://c2/"], p2);
+    send_bundle(
+        grpc_a,
+        temp_home.path(),
+        &["--aprs-path", "dtn://b3/,dtn://c2/"],
+        p2,
+    );
 
     // 3. Bundle 3: Spray-and-Wait with L=8 (8 -> 4 -> 2 across A -> B2 -> C2 -> D1)
     let p3 = "Bundle 3 Spray-and-Wait L=8";
-    send_bundle(grpc_a, &["--spray-copies", "8"], p3);
+    send_bundle(grpc_a, temp_home.path(), &["--spray-copies", "8"], p3);
 
     let mut reader = BufReader::new(stdout_pipe);
     let mut stdout_str = String::new();
@@ -384,20 +381,7 @@ routes contains {
         "expected remaining copies on dtnprint stderr: stderr={stderr_str:?}"
     );
 
-    bpa_a.shutdown().await;
-    bpa_b1.shutdown().await;
-    bpa_b2.shutdown().await;
-    bpa_b3.shutdown().await;
-    bpa_c1.shutdown().await;
-    bpa_c2.shutdown().await;
-    bpa_d1.shutdown().await;
-    h_a.abort();
-    h_b1.abort();
-    h_b2.abort();
-    h_b3.abort();
-    h_c1.abort();
-    h_c2.abort();
-    h_d1.abort();
+    common::shutdown_all([srv_a, srv_b1, srv_b2, srv_b3, srv_c1, srv_c2, srv_d1]).await;
 }
 
 fn make_route_free_node(
@@ -525,33 +509,26 @@ async fn test_aprs_directed_then_spray_and_wait_ending_discovery_route_free() {
     );
 
     let srv_e = HamServer::new(cfg_e).await.expect("srv_e");
-    let bpa_e = srv_e.bpa();
     let srv_d1 = HamServer::new(cfg_d1).await.expect("srv_d1");
-    let bpa_d1 = srv_d1.bpa();
     let srv_d2 = HamServer::new(cfg_d2).await.expect("srv_d2");
-    let bpa_d2 = srv_d2.bpa();
     let srv_c = HamServer::new(cfg_c).await.expect("srv_c");
-    let bpa_c = srv_c.bpa();
     let srv_x = HamServer::new(cfg_x).await.expect("srv_x");
-    let bpa_x = srv_x.bpa();
     let srv_b = HamServer::new(cfg_b).await.expect("srv_b");
-    let bpa_b = srv_b.bpa();
     let srv_a = HamServer::new(cfg_a).await.expect("srv_a");
-    let bpa_a = srv_a.bpa();
 
-    let h_e = tokio::spawn(async move { srv_e.run().await });
+    let h_e = common::RunningHamServer::spawn(srv_e);
     wait_for_tcp(tcp_e).await;
-    let h_d1 = tokio::spawn(async move { srv_d1.run().await });
+    let h_d1 = common::RunningHamServer::spawn(srv_d1);
     wait_for_tcp(tcp_d1).await;
-    let h_d2 = tokio::spawn(async move { srv_d2.run().await });
+    let h_d2 = common::RunningHamServer::spawn(srv_d2);
     wait_for_tcp(tcp_d2).await;
-    let h_c = tokio::spawn(async move { srv_c.run().await });
+    let h_c = common::RunningHamServer::spawn(srv_c);
     wait_for_tcp(tcp_c).await;
-    let h_x = tokio::spawn(async move { srv_x.run().await });
+    let h_x = common::RunningHamServer::spawn(srv_x);
     wait_for_tcp(tcp_x).await;
-    let h_b = tokio::spawn(async move { srv_b.run().await });
+    let h_b = common::RunningHamServer::spawn(srv_b);
     wait_for_tcp(tcp_b).await;
-    let h_a = tokio::spawn(async move { srv_a.run().await });
+    let h_a = common::RunningHamServer::spawn(srv_a);
     wait_for_tcp(tcp_a).await;
 
     wait_for_tcp(grpc_a).await;
@@ -685,18 +662,5 @@ async fn test_aprs_directed_then_spray_and_wait_ending_discovery_route_free() {
         "expected TREB traceback in dtnping output:\n{ping_stdout}"
     );
 
-    bpa_a.shutdown().await;
-    bpa_b.shutdown().await;
-    bpa_x.shutdown().await;
-    bpa_c.shutdown().await;
-    bpa_d1.shutdown().await;
-    bpa_d2.shutdown().await;
-    bpa_e.shutdown().await;
-    h_a.abort();
-    h_b.abort();
-    h_x.abort();
-    h_c.abort();
-    h_d1.abort();
-    h_d2.abort();
-    h_e.abort();
+    common::shutdown_all([h_a, h_b, h_x, h_c, h_d1, h_d2, h_e]).await;
 }

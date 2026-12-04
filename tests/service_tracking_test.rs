@@ -9,6 +9,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+mod common;
+
 use dtnpm::config::HamConfig;
 use dtnpm::server::HamServer;
 use hardy_async::async_trait;
@@ -81,9 +83,7 @@ async fn test_active_services_tracking_and_grpc_lifecycle() {
         .expect("HamServer builds");
 
     // Spawn the server in background
-    let s_handle = tokio::spawn(async move {
-        server.run().await.unwrap();
-    });
+    let s_handle = common::RunningHamServer::spawn(server);
 
     // Give server a moment to start gRPC and register permanent Echo and module services
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -171,7 +171,7 @@ async fn test_active_services_tracking_and_grpc_lifecycle() {
     assert!(final_eids.contains(&"dtn://f4test/files"));
     assert!(final_eids.contains(&"dtn://f4test/senml"));
 
-    s_handle.abort();
+    s_handle.shutdown().await;
 }
 
 #[tokio::test]
@@ -197,9 +197,7 @@ async fn test_log_buffer_endpoint_and_sse_events() {
 
     let server = HamServer::new(config).await.expect("HamServer builds");
     let service_tracker = server.service_tracker();
-    let s_handle = tokio::spawn(async move {
-        server.run().await.unwrap();
-    });
+    let s_handle = common::RunningHamServer::spawn(server);
 
     tokio::time::sleep(Duration::from_millis(300)).await;
 
@@ -236,5 +234,5 @@ async fn test_log_buffer_endpoint_and_sse_events() {
         "size": 1024
     }));
 
-    s_handle.abort();
+    s_handle.shutdown().await;
 }

@@ -1,5 +1,7 @@
 #![cfg(all(feature = "node", feature = "cla-file", feature = "mod-rego-routing"))]
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -534,12 +536,10 @@ clas:
     let cfg_b = HamConfig::load(Some(&statb_cfg_path)).expect("load statb config");
 
     let srv_a = HamServer::new(cfg_a).await.expect("srv_a");
-    let bpa_a = srv_a.bpa();
-    let h_a = tokio::spawn(async move { srv_a.run().await });
+    let h_a = common::RunningHamServer::spawn(srv_a);
 
     let srv_b = HamServer::new(cfg_b).await.expect("srv_b");
-    let bpa_b = srv_b.bpa();
-    let h_b = tokio::spawn(async move { srv_b.run().await });
+    let h_b = common::RunningHamServer::spawn(srv_b);
 
     // Wait for gRPC servers to bind, then give file watchers a brief settle.
     async fn wait_for_tcp_port(port: u16, timeout: Duration) {
@@ -701,10 +701,7 @@ clas:
         "STATA dtnprint missing STATB bundles: stdout={out_a:?}, stderr={err_a:?}"
     );
 
-    bpa_a.shutdown().await;
-    bpa_b.shutdown().await;
-    h_a.abort();
-    h_b.abort();
+    common::shutdown_all([h_a, h_b]).await;
 }
 
 #[tokio::test]

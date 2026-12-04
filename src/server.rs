@@ -1052,6 +1052,12 @@ impl HamServer {
         self.bpa.shutdown().await;
     }
 
+    /// Returns a cancellation token that triggers graceful server shutdown when cancelled.
+    #[must_use]
+    pub fn cancel_token(&self) -> hardy_async::CancellationToken {
+        self.tasks.cancel_token().clone()
+    }
+
     /// Accessor for the dynamic route manager.
     #[must_use]
     pub fn route_manager(&self) -> Arc<RouteManager> {
