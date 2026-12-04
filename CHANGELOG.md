@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0-rc.2] - 2026-12-04
+
+### Added
+- **CLA Runtime Supervisor & Live Cockpit (ADR-0024)**: Added unified CLA lifecycle management (`ClaRuntimeHandle`, `HamClaEngineFactory` hot-reload), Live Cockpit WebUI, CAT `rigctld` telemetry/PTT control, KISS `SetHardware` abstraction, and manual contact window opening across CLAs.
+- **Multi-Instance `file-cla` & Pre-Flight Validator (ADR-0023)**: Added `hardy-file-cla` multi-instance support with APRS aliases, `dtnpm check-config` dry-run validator, and startup sweep / corrupt-bundle disposal handling.
+- **Built-in `ansrvr` & Route-Free Mesh Replies**: Wired `AnsrvrService` with expiry pruning, added TREB traceback replies (`dtnping`, `echo`, `dtntrigger` `DTN_RETURN_PATH`), and route-free APRS / Spray-and-Wait forwarding.
+- **Profiles & Radio Examples**: Added the minimal `station` Cargo feature profile and `STATA`/`STATB` ESP-NOW KISS example configurations for LTP and HQFBP.
+- **Uniform UTC WebUI Timestamps**: Added a `Time (UTC)` column to the Rego Decision Audit Log and standardized all WebUI timestamps and labels to UTC.
+
+### Fixed / Hardened
+- **CAT `rigctld` Connection Stability**: Switched `RigctldClient` to a persistent connection to eliminate connect/disconnect churn.
+- **`file-cla` & Supply-Chain Security**: Enforced `0700` spool directory creation, strict path boundaries (`HOME`, cwd, station dir, root), default `64 MiB` max bundle size cap, and upgraded `url` (`RUSTSEC-2026-0592`).
+- **BPA Recovery & Test Teardown**: Attached Rego SQLite storage prior to BPA recovery and migrated integration tests to graceful `HamServer::cancel_token()` shutdown (eliminating `TaskPool` `SIGABRT` races).
+
 ## [0.3.0-rc.1] - 2026-11-20
 
 ### Added
