@@ -42,7 +42,7 @@ pub struct HamServer {
     service_tracker: ServiceTracker,
     grpc_config: Option<hardy_proto::server::Config>,
     tcp_peers: Vec<(Arc<hardy_tcpclv4::Tcpclv4>, Vec<SocketAddr>)>,
-    coordinators: Vec<ContactCoordinator>,
+    coordinators: Vec<(ContactCoordinator, tokio::sync::watch::Receiver<bool>)>,
     #[cfg(feature = "web-core")]
     web_injector: Option<WebBundleInjector>,
     #[cfg(feature = "web-core")]
@@ -199,14 +199,35 @@ impl HamServer {
         let mut tcp_peers = Vec::new();
         let mut coordinators = Vec::new();
         #[cfg(feature = "cla-file")]
-        let mut file_cla_registry = FileClaPathRegistry::for_config(&config);
+        let file_cla_registry = Arc::new(tokio::sync::Mutex::new(FileClaPathRegistry::for_config(
+            &config,
+        )));
         for cla_config in config.clas.clone() {
-            #[cfg(feature = "mod-rego-routing")]
+            let cla_config_orig = cla_config.clone();
+            if !cla_config.enabled {
+                info!(
+                    "CLA '{}' is disabled in config; skipping BPA registration",
+                    cla_config.name
+                );
+                cla_manager
+                    .register_managed_cla(dtnpm_core::cla_manager::ManagedClaEntry::from_config(
+                        cla_config_orig,
+                    ))
+                    .await;
+                continue;
+            }
+            let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+            let mut cla_coord_handles: Option<(
+                tokio::sync::mpsc::Sender<dtnpm_core::coordinator::CoordinatorCommand>,
+                tokio::sync::watch::Receiver<dtnpm_core::coordinator::CoordinatorWindowStatus>,
+            )> = None;
             let cla_aliases = cla_config.effective_aliases();
-            #[cfg_attr(not(feature = "mod-rego-routing"), allow(unused_variables))]
-            let (cla, init, cla_type_name): (Arc<dyn Cla>, ClaInit, &'static str) = match cla_config
-                .cla_type
-            {
+            let (cla, init, cla_type_name, runtime_handle): (
+                Arc<dyn Cla>,
+                ClaInit,
+                &'static str,
+                Arc<dyn dtnpm_core::cla_supervisor::ClaRuntimeHandle>,
+            ) = match cla_config.cla_type {
                 ClaType::TcpClv4(tcp_cfg) => {
                     let mut b = hardy_tcpclv4::Tcpclv4::builder();
                     if let Some(listeners) = tcp_cfg.listeners {
@@ -238,6 +259,7 @@ impl HamServer {
                     let cla = Arc::new(b.build().context("Failed to build TCPCLv4 CLA")?);
                     let init = cla.cla_init();
 
+                    let mut default_tcp_peers = Vec::new();
                     if let Some(peers) = tcp_cfg.peers {
                         let mut resolved_peers = Vec::new();
                         for peer_str in peers {
@@ -245,6 +267,7 @@ impl HamServer {
                                 Ok(addrs) => {
                                     for addr in addrs {
                                         resolved_peers.push(addr);
+                                        default_tcp_peers.push(addr);
                                         cla_manager.register_tcp_peer(cla.clone(), addr).await;
 
                                         if let Some(ref sched) = cla_config.schedule {
@@ -301,10 +324,13 @@ impl HamServer {
                                                         30,
                                                     ),
                                                 };
-                                                coordinators.push(ContactCoordinator::new(
-                                                    endpoint,
-                                                    vec![target],
+                                                let coord =
+                                                    ContactCoordinator::new(endpoint, vec![target]);
+                                                cla_coord_handles = Some((
+                                                    coord.control_handle(),
+                                                    coord.status_receiver(),
                                                 ));
+                                                coordinators.push((coord, cancel_rx.clone()));
                                             }
                                         }
                                     }
@@ -322,7 +348,14 @@ impl HamServer {
                         }
                     }
 
-                    (cla, init, "tcpclv4")
+                    let runtime_handle: Arc<dyn dtnpm_core::cla_supervisor::ClaRuntimeHandle> =
+                        Arc::new(crate::cla_runtime::TcpclRuntimeHandle {
+                            cla: cla.clone(),
+                            cla_manager: cla_manager.clone(),
+                            cla_name: cla_config.name.clone(),
+                            default_peers: default_tcp_peers,
+                        });
+                    (cla, init, "tcpclv4", runtime_handle)
                 }
 
                 #[cfg(feature = "cla-mercury")]
@@ -435,10 +468,19 @@ impl HamServer {
                     }
 
                     if !targets.is_empty() {
-                        coordinators.push(ContactCoordinator::new(cla.clone(), targets));
+                        let coord = ContactCoordinator::new(cla.clone(), targets);
+                        cla_coord_handles = Some((coord.control_handle(), coord.status_receiver()));
+                        coordinators.push((coord, cancel_rx.clone()));
                     }
 
-                    (cla, init, "mercury_arq")
+                    let runtime_handle: Arc<dyn dtnpm_core::cla_supervisor::ClaRuntimeHandle> =
+                        Arc::new(crate::cla_runtime::MercuryRuntimeHandle {
+                            cla: cla.clone(),
+                            cla_manager: cla_manager.clone(),
+                            cla_name: cla_config.name.clone(),
+                            default_peer: mercury_cfg.peers.first().map(|p| p.callsign.clone()),
+                        });
+                    (cla, init, "mercury_arq", runtime_handle)
                 }
 
                 #[cfg(not(feature = "cla-mercury"))]
@@ -470,10 +512,13 @@ impl HamServer {
                                 "Initializing LTP CLA '{}' (Engine ID {})",
                                 cla_config.name, ltp_cfg.engine_id
                             );
-                            let cla = dtnpm_cla_ltp_kiss::LtpCla::new(ltp_cfg);
+                            let cla = Arc::new(dtnpm_cla_ltp_kiss::LtpCla::new(ltp_cfg));
                             let init = cla.cla_init();
-                            let cla: Arc<dyn Cla> = Arc::new(cla);
-                            (cla, init, "ltp")
+                            let runtime_handle: Arc<
+                                dyn dtnpm_core::cla_supervisor::ClaRuntimeHandle,
+                            > = Arc::new(crate::cla_runtime::LtpRuntimeHandle(cla.clone()));
+                            let cla_dyn: Arc<dyn Cla> = cla;
+                            (cla_dyn, init, "ltp", runtime_handle)
                         }
                         #[cfg(feature = "cla-hqfbp")]
                         "hqfbp" => {
@@ -488,15 +533,29 @@ impl HamServer {
                                     )
                                 })?;
                             info!("Initializing HQFBP CLA '{}'", cla_config.name);
-                            let cla = dtnpm_cla_hqfbp_kiss::HqfbpCla::new(hqfbp_cfg);
+                            let cla = Arc::new(dtnpm_cla_hqfbp_kiss::HqfbpCla::new(hqfbp_cfg));
                             let init = cla.cla_init();
-                            let cla: Arc<dyn Cla> = Arc::new(cla);
-                            (cla, init, "hqfbp")
+                            let runtime_handle: Arc<
+                                dyn dtnpm_core::cla_supervisor::ClaRuntimeHandle,
+                            > = Arc::new(crate::cla_runtime::HqfbpRuntimeHandle(cla.clone()));
+                            let cla_dyn: Arc<dyn Cla> = cla;
+                            (cla_dyn, init, "hqfbp", runtime_handle)
                         }
                         #[cfg(feature = "cla-file")]
                         "file-cla" | "file" => {
-                            let (cla, init) = init_file_cla(&cla_config, &mut file_cla_registry)?;
-                            (cla, init, "file-cla")
+                            let (cla, init) = {
+                                let mut reg = file_cla_registry.lock().await;
+                                init_file_cla(&cla_config, &mut reg)?
+                            };
+                            let runtime_handle: Arc<
+                                dyn dtnpm_core::cla_supervisor::ClaRuntimeHandle,
+                            > = Arc::new(crate::cla_runtime::FileClaRuntimeHandle {
+                                cla_name: cla_config.name.clone(),
+                                cla: cla.clone(),
+                                registry: file_cla_registry.clone(),
+                            });
+                            let cla_dyn: Arc<dyn Cla> = cla;
+                            (cla_dyn, init, "file-cla", runtime_handle)
                         }
                         _ => {
                             warn!(
@@ -510,16 +569,65 @@ impl HamServer {
             };
 
             #[cfg(feature = "mod-rego-routing")]
+            let inner_observer: Option<
+                Arc<dyn dtnpm_core::cla_observer::PeerObserver>,
+            > = Some(rego_module.engine().clone());
+            #[cfg(not(feature = "mod-rego-routing"))]
+            let inner_observer: Option<
+                Arc<dyn dtnpm_core::cla_observer::PeerObserver>,
+            > = None;
+            let observer: Arc<dyn dtnpm_core::cla_observer::PeerObserver> = Arc::new(
+                crate::cla_runtime::ClaProgressObserver::new(cla_manager.clone(), inner_observer),
+            );
             let cla: Arc<dyn Cla> = dtnpm_core::cla_observer::ObservedCla::wrap_with_aliases(
                 cla_config.name.clone(),
                 cla_type_name,
                 cla_aliases,
                 cla,
-                rego_module.engine().clone(),
+                observer,
             );
 
-            builder = builder.cla(cla_config.name, cla, None, init);
+            builder = builder.cla(cla_config.name.clone(), cla, None, init);
+            let mut managed_entry =
+                dtnpm_core::cla_manager::ManagedClaEntry::from_config(cla_config_orig.clone());
+            managed_entry.runtime_handle = Some(runtime_handle);
+            if let Some((coord_cmd, coord_status)) = cla_coord_handles {
+                managed_entry.coordinator_cmd = Some(coord_cmd);
+                managed_entry.coordinator_status = Some(coord_status);
+            }
+            managed_entry.cancel_tx = Some(cancel_tx);
+            crate::cla_runtime::attach_cla_aux_tasks(
+                &cla_config_orig,
+                &mut managed_entry,
+                &tasks,
+                &cla_manager,
+                cancel_rx,
+            )
+            .await;
+            cla_manager.register_managed_cla(managed_entry).await;
         }
+
+        cla_manager
+            .set_queue_context(
+                Some(config.storage.effective_db_path()),
+                Some(route_manager.clone()),
+            )
+            .await;
+        let cla_factory = Arc::new(crate::cla_runtime::HamClaEngineFactory::new(
+            cla_manager.clone(),
+            tasks.cancel_token().clone(),
+            #[cfg(feature = "cla-file")]
+            file_cla_registry,
+            #[cfg(feature = "mod-rego-routing")]
+            Some(rego_module.engine().clone()),
+        ));
+        cla_manager
+            .configure_runtime(
+                config.config_path.clone(),
+                config.callsign.clone(),
+                Some(cla_factory.clone()),
+            )
+            .await;
 
         #[cfg(feature = "web-core")]
         let web_injector = if config.web.is_some() {
@@ -564,6 +672,7 @@ impl HamServer {
         };
 
         let bpa = Arc::new(builder.build().await.map_err(anyhow::Error::from_boxed)?);
+        cla_factory.set_bpa(bpa.clone());
 
         let grpc_config = if config.grpc.enabled || config.grpc.auth.socket_path.is_some() {
             Some(hardy_proto::server::Config {
@@ -728,9 +837,12 @@ impl HamServer {
         );
 
         let coordinators = std::mem::take(&mut self.coordinators);
-        for coordinator in coordinators {
-            let cancel = self.tasks.cancel_token().clone();
-            coordinator.spawn(cancel);
+        for (coordinator, cancel_rx) in coordinators {
+            crate::cla_runtime::spawn_linked_coordinator(
+                coordinator,
+                self.tasks.cancel_token().clone(),
+                cancel_rx,
+            );
         }
 
         for (cla, addrs) in &self.tcp_peers {

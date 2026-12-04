@@ -30,6 +30,9 @@ async fn test_ham_server_in_memory_startup() {
         policy: None,
         schedule: None,
         aliases: Vec::new(),
+        enabled: true,
+        modem_process: None,
+        cat_control: None,
     });
 
     // 2. Add LTP CLA with UDP transport via generic ClaType::Other
@@ -48,6 +51,9 @@ async fn test_ham_server_in_memory_startup() {
         policy: None,
         schedule: None,
         aliases: Vec::new(),
+        enabled: true,
+        modem_process: None,
+        cat_control: None,
     });
 
     // 3. Add HQFBP CLA with UDP transport via generic ClaType::Other
@@ -66,6 +72,9 @@ async fn test_ham_server_in_memory_startup() {
         policy: None,
         schedule: None,
         aliases: Vec::new(),
+        enabled: true,
+        modem_process: None,
+        cat_control: None,
     });
 
     let server = HamServer::new(config)

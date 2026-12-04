@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Context;
-use hardy_bpa::cla::{Cla, ClaInit};
+use hardy_bpa::cla::ClaInit;
 use hardy_bpv7::eid::NodeId;
 use serde::Deserialize;
 use tracing::{info, warn};
@@ -114,6 +114,14 @@ where
     deserializer.deserialize_any(OptByteSizeVisitor)
 }
 
+/// Paths owned by a single `file-cla` instance so they can be released on unregister/delete.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RegisteredFileClaPaths {
+    pub(crate) outbox: Option<PathBuf>,
+    pub(crate) refused_dirs: Vec<PathBuf>,
+    pub(crate) inboxes: Vec<PathBuf>,
+}
+
 /// Tracks canonicalized `file-cla` spool directories across all configured instances
 /// to prevent duplicate watchers, forwarding loops, and quarantine of station files.
 pub(crate) struct FileClaPathRegistry {
@@ -121,6 +129,7 @@ pub(crate) struct FileClaPathRegistry {
     pub(crate) inboxes: HashSet<PathBuf>,
     pub(crate) refused_dirs: HashSet<PathBuf>,
     pub(crate) protected_dirs: HashSet<PathBuf>,
+    pub(crate) registered_by_cla: HashMap<String, RegisteredFileClaPaths>,
 }
 
 impl FileClaPathRegistry {
@@ -152,6 +161,22 @@ impl FileClaPathRegistry {
             inboxes: HashSet::new(),
             refused_dirs: HashSet::new(),
             protected_dirs,
+            registered_by_cla: HashMap::new(),
+        }
+    }
+
+    /// Releases all spool directories registered by `cla_name` so it can be re-created or updated.
+    pub(crate) fn release(&mut self, cla_name: &str) {
+        if let Some(entry) = self.registered_by_cla.remove(cla_name) {
+            if let Some(outbox) = entry.outbox {
+                self.outboxes.remove(&outbox);
+            }
+            for r in entry.refused_dirs {
+                self.refused_dirs.remove(&r);
+            }
+            for inbox in entry.inboxes {
+                self.inboxes.remove(&inbox);
+            }
         }
     }
 }
@@ -274,7 +299,7 @@ pub fn parse_file_cla_config(cla_config: &ClaConfig) -> anyhow::Result<ParsedFil
 pub(crate) fn init_file_cla(
     cla_config: &ClaConfig,
     registry: &mut FileClaPathRegistry,
-) -> anyhow::Result<(Arc<dyn Cla>, ClaInit)> {
+) -> anyhow::Result<(Arc<hardy_file_cla::Cla>, ClaInit)> {
     let parsed = parse_file_cla_config(cla_config)?;
     let file_cfg = parsed.hardy_cfg;
     let max_bundle_size = parsed.max_bundle_size;
@@ -413,16 +438,25 @@ pub(crate) fn init_file_cla(
         anyhow::anyhow!("Failed to initialize File CLA '{}': {e}", cla_config.name)
     })?;
 
+    let mut owned = RegisteredFileClaPaths::default();
     if let Some(canon) = canon_outbox {
-        registry.refused_dirs.insert(canon.join("refused"));
-        if let Ok(canon_refused) = std::fs::canonicalize(canon.join("refused")) {
-            registry.refused_dirs.insert(canon_refused);
+        let r1 = canon.join("refused");
+        registry.refused_dirs.insert(r1.clone());
+        owned.refused_dirs.push(r1.clone());
+        if let Ok(canon_refused) = std::fs::canonicalize(&r1) {
+            registry.refused_dirs.insert(canon_refused.clone());
+            owned.refused_dirs.push(canon_refused);
         }
-        registry.outboxes.insert(canon);
+        registry.outboxes.insert(canon.clone());
+        owned.outbox = Some(canon);
     }
+    owned.inboxes.extend(validated_inboxes.iter().cloned());
     registry.inboxes.extend(validated_inboxes);
+    registry
+        .registered_by_cla
+        .insert(cla_config.name.clone(), owned);
 
-    let cla: Arc<dyn Cla> = Arc::new(cla);
+    let cla: Arc<hardy_file_cla::Cla> = Arc::new(cla);
     let init = ClaInit {
         max_bundle_size,
         ..ClaInit::default()
@@ -757,6 +791,9 @@ mod tests {
             policy: None,
             schedule: None,
             aliases: Vec::new(),
+            enabled: true,
+            modem_process: None,
+            cat_control: None,
         }
     }
 
@@ -909,5 +946,24 @@ mod tests {
             ..Default::default()
         };
         assert!(validate_file_clas_dry_run(&dup_inbox_cfg).is_err());
+    }
+
+    #[test]
+    fn release_allows_reinitializing_same_file_cla_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outbox = tmp.path().join("rel_out");
+        let inbox = tmp.path().join("rel_in");
+        let cfg = make_cla(
+            "rel-cla",
+            json!({
+                "outbox": outbox,
+                "peers": { "dtn://f4peer/": inbox }
+            }),
+        );
+        let mut reg = FileClaPathRegistry::for_config(&HamConfig::default());
+        assert!(init_file_cla(&cfg, &mut reg).is_ok());
+        assert!(init_file_cla(&cfg, &mut reg).is_err());
+        reg.release("rel-cla");
+        assert!(init_file_cla(&cfg, &mut reg).is_ok());
     }
 }

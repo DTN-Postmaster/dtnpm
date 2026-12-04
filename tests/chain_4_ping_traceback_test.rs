@@ -54,6 +54,9 @@ fn make_route_free_chain_node(
             policy: None,
             schedule: None,
             aliases: Vec::new(),
+            enabled: true,
+            modem_process: None,
+            cat_control: None,
         }],
         routes: vec![],
         ..Default::default()

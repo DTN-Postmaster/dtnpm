@@ -204,6 +204,9 @@ async fn test_multiple_file_clas_aprs_alias_routing() {
                 policy: None,
                 schedule: None,
                 aliases: vec!["USB".to_string()],
+                enabled: true,
+                modem_process: None,
+                cat_control: None,
             },
             ClaConfig {
                 name: "ext-bridge".to_string(),
@@ -218,6 +221,9 @@ async fn test_multiple_file_clas_aprs_alias_routing() {
                 policy: None,
                 schedule: None,
                 aliases: vec!["EXT".to_string()],
+                enabled: true,
+                modem_process: None,
+                cat_control: None,
             },
             ClaConfig {
                 name: "ingest-spool".to_string(),
@@ -230,6 +236,9 @@ async fn test_multiple_file_clas_aprs_alias_routing() {
                 policy: None,
                 schedule: None,
                 aliases: Vec::new(),
+                enabled: true,
+                modem_process: None,
+                cat_control: None,
             },
         ],
     );
@@ -324,6 +333,9 @@ async fn test_file_cla_fails_startup_on_uncreatable_path() {
             policy: None,
             schedule: None,
             aliases: vec!["USB".to_string()],
+            enabled: true,
+            modem_process: None,
+            cat_control: None,
         }],
     );
 
@@ -354,6 +366,9 @@ async fn test_file_cla_rejects_unknown_config_field() {
             policy: None,
             schedule: None,
             aliases: vec!["USB".to_string()],
+            enabled: true,
+            modem_process: None,
+            cat_control: None,
         }],
     );
 
@@ -390,6 +405,9 @@ async fn test_file_cla_rejects_outbox_inbox_overlap_and_duplicate_outbox() {
             policy: None,
             schedule: None,
             aliases: Vec::new(),
+            enabled: true,
+            modem_process: None,
+            cat_control: None,
         }],
     );
     let err = match HamServer::new(loop_cfg).await {
@@ -415,6 +433,9 @@ async fn test_file_cla_rejects_outbox_inbox_overlap_and_duplicate_outbox() {
                 policy: None,
                 schedule: None,
                 aliases: Vec::new(),
+                enabled: true,
+                modem_process: None,
+                cat_control: None,
             },
             ClaConfig {
                 name: "usb-2".to_string(),
@@ -425,6 +446,9 @@ async fn test_file_cla_rejects_outbox_inbox_overlap_and_duplicate_outbox() {
                 policy: None,
                 schedule: None,
                 aliases: Vec::new(),
+                enabled: true,
+                modem_process: None,
+                cat_control: None,
             },
         ],
     );
@@ -704,6 +728,9 @@ async fn test_file_cla_rejects_shared_peer_inbox_within_same_cla() {
             policy: None,
             schedule: None,
             aliases: Vec::new(),
+            enabled: true,
+            modem_process: None,
+            cat_control: None,
         }],
     );
 
@@ -737,6 +764,9 @@ async fn test_file_cla_enforces_max_bundle_size() {
             policy: None,
             schedule: None,
             aliases: Vec::new(),
+            enabled: true,
+            modem_process: None,
+            cat_control: None,
         }],
     );
     let err = match HamServer::new(zero_cfg).await {
@@ -769,6 +799,9 @@ async fn test_file_cla_enforces_max_bundle_size() {
             policy: None,
             schedule: None,
             aliases: Vec::new(),
+            enabled: true,
+            modem_process: None,
+            cat_control: None,
         }],
     );
 
@@ -823,6 +856,9 @@ async fn test_file_cla_creates_spool_dirs_with_0700_permissions() {
             policy: None,
             schedule: None,
             aliases: Vec::new(),
+            enabled: true,
+            modem_process: None,
+            cat_control: None,
         }],
     );
 
@@ -859,6 +895,9 @@ async fn test_file_cla_creates_spool_dirs_with_0700_permissions() {
             policy: None,
             schedule: None,
             aliases: Vec::new(),
+            enabled: true,
+            modem_process: None,
+            cat_control: None,
         }],
     );
     assert!(HamServer::new(bad_cfg).await.is_err());
@@ -884,6 +923,9 @@ async fn test_file_cla_rejects_dangerous_and_refused_paths() {
             policy: None,
             schedule: None,
             aliases: Vec::new(),
+            enabled: true,
+            modem_process: None,
+            cat_control: None,
         }],
     );
     let err = match HamServer::new(empty_cfg).await {
@@ -904,6 +946,9 @@ async fn test_file_cla_rejects_dangerous_and_refused_paths() {
             policy: None,
             schedule: None,
             aliases: Vec::new(),
+            enabled: true,
+            modem_process: None,
+            cat_control: None,
         }],
     );
     let err = match HamServer::new(dot_cfg).await {
@@ -925,6 +970,9 @@ async fn test_file_cla_rejects_dangerous_and_refused_paths() {
             policy: None,
             schedule: None,
             aliases: Vec::new(),
+            enabled: true,
+            modem_process: None,
+            cat_control: None,
         }],
     );
     data_dir_cfg.storage.in_memory = false;
@@ -950,6 +998,9 @@ async fn test_file_cla_rejects_dangerous_and_refused_paths() {
                 policy: None,
                 schedule: None,
                 aliases: Vec::new(),
+                enabled: true,
+                modem_process: None,
+                cat_control: None,
             },
             ClaConfig {
                 name: "refused-cla".to_string(),
@@ -960,6 +1011,9 @@ async fn test_file_cla_rejects_dangerous_and_refused_paths() {
                 policy: None,
                 schedule: None,
                 aliases: Vec::new(),
+                enabled: true,
+                modem_process: None,
+                cat_control: None,
             },
         ],
     );
@@ -982,6 +1036,9 @@ async fn test_file_cla_rejects_dangerous_and_refused_paths() {
                 policy: None,
                 schedule: None,
                 aliases: Vec::new(),
+                enabled: true,
+                modem_process: None,
+                cat_control: None,
             }],
         );
         let err = match HamServer::new(cfg).await {
@@ -1064,6 +1121,9 @@ async fn test_file_cla_rejects_non_object_config_payload() {
             policy: None,
             schedule: None,
             aliases: Vec::new(),
+            enabled: true,
+            modem_process: None,
+            cat_control: None,
         }],
     );
 
@@ -1106,6 +1166,9 @@ async fn test_file_cla_rejects_permissive_dir_unless_opted_in() {
             policy: None,
             schedule: None,
             aliases: Vec::new(),
+            enabled: true,
+            modem_process: None,
+            cat_control: None,
         }],
     );
     let err = match HamServer::new(strict_cfg).await {
@@ -1133,6 +1196,9 @@ async fn test_file_cla_rejects_permissive_dir_unless_opted_in() {
             policy: None,
             schedule: None,
             aliases: Vec::new(),
+            enabled: true,
+            modem_process: None,
+            cat_control: None,
         }],
     );
     let server = HamServer::new(opted_in_cfg)
@@ -1252,6 +1318,9 @@ async fn test_file_cla_startup_sweep_and_corrupt_bundle_disposal() {
             policy: None,
             schedule: None,
             aliases: Vec::new(),
+            enabled: true,
+            modem_process: None,
+            cat_control: None,
         }],
     );
 

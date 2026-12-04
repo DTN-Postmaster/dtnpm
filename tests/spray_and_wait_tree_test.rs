@@ -57,6 +57,9 @@ fn make_node_config(
             policy: None,
             schedule: None,
             aliases: Vec::new(),
+            enabled: true,
+            modem_process: None,
+            cat_control: None,
         }],
         routes: vec![],
         rego_routing: custom_routing_rego.map(|rego| RegoRoutingYamlConfig {
