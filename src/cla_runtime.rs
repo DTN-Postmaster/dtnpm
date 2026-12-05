@@ -783,6 +783,7 @@ impl ClaEngineFactory for HamClaEngineFactory {
                             node_id: p.effective_node_id().parse().ok(),
                         })
                         .collect(),
+                    cscl: Default::default(),
                 };
                 let cla = Arc::new(dtnpm_cla_mercury_arq::MercuryCla::new(m_cfg));
                 let init = cla.cla_init();
