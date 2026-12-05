@@ -381,6 +381,8 @@ impl HamServer {
                         bandwidth: mercury_cfg.bandwidth,
                         connect_timeout: mercury_cfg.connect_timeout,
                         grace_period: mercury_cfg.grace_period,
+                        disconnect_timeout: dtnpm_cla_mercury_arq::Config::default()
+                            .disconnect_timeout,
                         idle_timeout: mercury_cfg.idle_timeout,
                         peers: mercury_cfg
                             .peers
@@ -480,7 +482,15 @@ impl HamServer {
                             cla_manager: cla_manager.clone(),
                             cla_name: cla_config.name.clone(),
                             default_peer: mercury_cfg.peers.first().map(|p| p.callsign.clone()),
+                            grace_period: mercury_cfg
+                                .grace_period
+                                .unwrap_or(std::time::Duration::from_secs(60)),
                         });
+                    crate::cla_runtime::spawn_mercury_telemetry_bridge(
+                        cla.clone(),
+                        cla_manager.clone(),
+                        cla_config.name.clone(),
+                    );
                     (cla, init, "mercury_arq", runtime_handle)
                 }
 

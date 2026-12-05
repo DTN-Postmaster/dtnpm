@@ -107,6 +107,68 @@ impl ClaRuntimeHandle for TcpclRuntimeHandle {
     }
 }
 
+#[cfg(feature = "cla-mercury")]
+pub fn spawn_mercury_telemetry_bridge(
+    cla: Arc<dtnpm_cla_mercury_arq::MercuryCla>,
+    cla_manager: ClaManager,
+    cla_name: String,
+) {
+    let mut events = cla.subscribe_events();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        let mut last_in_flight: Option<dtnpm_core::cla_supervisor::InFlightTransferDto> = None;
+
+        loop {
+            tokio::select! {
+                ev = events.recv() => {
+                    match ev {
+                        Ok(ev) => {
+                            cla_manager.push_console(&cla_name, ev.tag, ev.message).await;
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                            cla_manager
+                                .push_console(
+                                    &cla_name,
+                                    "CSCL",
+                                    format!("(telemetry bridge lagged, skipped {skipped} events)"),
+                                )
+                                .await;
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                _ = tick.tick() => {
+                    let s = cla.telemetry_snapshot().await;
+                    let next = s.in_flight_bundle_id.as_ref().map(|bid| {
+                        let phase = if s.in_flight_waiting_ack {
+                            "Waiting ACK"
+                        } else if s.ptt_tx {
+                            "TX"
+                        } else {
+                            "ARQ"
+                        };
+                        let seq_str = s
+                            .in_flight_seq
+                            .map(|seq| format!("seq={seq} • "))
+                            .unwrap_or_default();
+                        dtnpm_core::cla_supervisor::InFlightTransferDto {
+                            bundle_id: bid.clone(),
+                            display_name: format!("{seq_str}{phase} • {bid}"),
+                            sent_bytes: s.in_flight_sent_bytes,
+                            total_bytes: s.in_flight_payload_bytes,
+                            progress_pct: s.in_flight_progress_pct,
+                        }
+                    });
+                    if next != last_in_flight {
+                        last_in_flight = next.clone();
+                        cla_manager.update_in_flight(&cla_name, next).await;
+                    }
+                }
+            }
+        }
+    });
+}
+
 /// Runtime handle for `MercuryCla`.
 #[cfg(feature = "cla-mercury")]
 pub struct MercuryRuntimeHandle {
@@ -114,6 +176,7 @@ pub struct MercuryRuntimeHandle {
     pub cla_manager: ClaManager,
     pub cla_name: String,
     pub default_peer: Option<String>,
+    pub grace_period: Duration,
 }
 
 #[cfg(feature = "cla-mercury")]
@@ -123,7 +186,7 @@ impl ClaRuntimeHandle for MercuryRuntimeHandle {
         &self,
         peer: Option<String>,
         duration: Duration,
-        _until_drained: bool,
+        until_drained: bool,
     ) -> Result<(), String> {
         let target = peer
             .as_deref()
@@ -138,6 +201,7 @@ impl ClaRuntimeHandle for MercuryRuntimeHandle {
         let cla = self.cla.clone();
         let mgr = self.cla_manager.clone();
         let cla_name = self.cla_name.clone();
+        let grace_period = self.grace_period;
         mgr.set_cla_state(
             &cla_name,
             ClaOperationalState::Connecting,
@@ -162,8 +226,54 @@ impl ClaRuntimeHandle for MercuryRuntimeHandle {
                         format!("Mercury ARQ connected to {target}"),
                     )
                     .await;
-                    tokio::time::sleep(duration).await;
-                    let _ = cla.disconnect().await;
+
+                    let started_at = tokio::time::Instant::now();
+                    let mut last_activity_at = started_at;
+                    let init_snap = cla.telemetry_snapshot().await;
+                    let mut prev_tx = init_snap.tx_frames;
+                    let mut prev_rx = init_snap.rx_frames;
+                    let mut prev_acks = init_snap.cscl_acks_rx;
+                    const DRAIN_QUIET_WINDOW: Duration = Duration::from_secs(15);
+
+                    loop {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        if !cla.is_connected().await {
+                            break;
+                        }
+                        let now = tokio::time::Instant::now();
+                        let snap = cla.telemetry_snapshot().await;
+                        let busy = snap.has_pending_transfers
+                            || snap.ptt_tx
+                            || snap.buffer_bytes.unwrap_or(0) > 0;
+                        if busy
+                            || snap.tx_frames != prev_tx
+                            || snap.rx_frames != prev_rx
+                            || snap.cscl_acks_rx != prev_acks
+                        {
+                            prev_tx = snap.tx_frames;
+                            prev_rx = snap.rx_frames;
+                            prev_acks = snap.cscl_acks_rx;
+                            last_activity_at = now;
+                        }
+
+                        if until_drained {
+                            if started_at.elapsed() >= duration
+                                || (started_at.elapsed() >= DRAIN_QUIET_WINDOW
+                                    && !busy
+                                    && last_activity_at.elapsed() >= DRAIN_QUIET_WINDOW)
+                            {
+                                break;
+                            }
+                        } else if started_at.elapsed() >= duration
+                            && (!busy || started_at.elapsed() >= duration + grace_period)
+                        {
+                            break;
+                        }
+                    }
+
+                    if cla.is_connected().await {
+                        let _ = cla.disconnect().await;
+                    }
                     mgr.set_cla_state(&cla_name, ClaOperationalState::IdleManual, None, None)
                         .await;
                 }
@@ -774,6 +884,7 @@ impl ClaEngineFactory for HamClaEngineFactory {
                     bandwidth: mercury_cfg.bandwidth,
                     connect_timeout: mercury_cfg.connect_timeout,
                     grace_period: mercury_cfg.grace_period,
+                    disconnect_timeout: dtnpm_cla_mercury_arq::Config::default().disconnect_timeout,
                     idle_timeout: mercury_cfg.idle_timeout,
                     peers: mercury_cfg
                         .peers
@@ -805,7 +916,13 @@ impl ClaEngineFactory for HamClaEngineFactory {
                     cla_manager: self.cla_manager.clone(),
                     cla_name: cfg.name.clone(),
                     default_peer: mercury_cfg.peers.first().map(|p| p.callsign.clone()),
+                    grace_period: mercury_cfg.grace_period.unwrap_or(Duration::from_secs(60)),
                 });
+                spawn_mercury_telemetry_bridge(
+                    cla.clone(),
+                    self.cla_manager.clone(),
+                    cfg.name.clone(),
+                );
                 (cla, init, "mercury_arq", handle)
             }
             #[cfg(not(feature = "cla-mercury"))]
