@@ -239,3 +239,148 @@ async fn test_log_buffer_endpoint_and_sse_events() {
 
     s_handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_dtnsend_cla_outbound_chat_mirrors_into_chat_ui() {
+    use dtnpm_core::security::{Direction, KeyEntry, sign_bundle_with_key};
+    use hardy_bpa::bpa::BpaRegistration;
+    use hardy_bpa::cla::{Acceptance, Cla, ClaAddress, ClaInit, ForwardBundleResult, Sink};
+    use hardy_bpv7::builder::Builder;
+    use hardy_bpv7::creation_timestamp::CreationTimestamp;
+    use hardy_bpv7::eid::NodeId;
+    use std::num::NonZeroU64;
+
+    #[derive(Default)]
+    struct DtnsendMockCla {
+        sink: OnceCell<Arc<dyn Sink>>,
+    }
+
+    #[hardy_async::async_trait]
+    impl Cla for DtnsendMockCla {
+        async fn on_register(
+            &self,
+            sink: Box<dyn Sink>,
+            _node_ids: &[NodeId],
+            _max_bundle_size: Option<NonZeroU64>,
+        ) {
+            let _ = self.sink.set(sink.into());
+        }
+
+        async fn on_unregister(&self) {}
+
+        async fn forward(
+            &self,
+            _queue: Option<u32>,
+            _cla_addr: &ClaAddress,
+            _bundle_id: &hardy_bpv7::bundle::Id,
+            _total_len: u64,
+            _stream: &mut dyn hardy_bpa::stream::Receiver<hardy_bpa::cla::Segment>,
+        ) -> hardy_bpa::cla::Result<ForwardBundleResult> {
+            Ok(ForwardBundleResult::Sent)
+        }
+    }
+
+    let config = HamConfig {
+        callsign: Some("F4MIRROR".to_string()),
+        node_id: "dtn://f4mirror/".to_string(),
+        storage: dtnpm::config::StorageConfig {
+            in_memory: true,
+            ..Default::default()
+        },
+        grpc: dtnpm::config::GrpcConfig {
+            enabled: true,
+            address: "127.0.0.1:54323".parse().unwrap(),
+            ..Default::default()
+        },
+        web: Some(dtnpm::config::WebConfig {
+            address: "127.0.0.1:8890".parse().unwrap(),
+            static_dir: std::path::PathBuf::from("../dtnpm-web-core/ui/dist"),
+        }),
+        ..Default::default()
+    };
+
+    let server = HamServer::new(config).await.expect("HamServer builds");
+    let s_handle = common::RunningHamServer::spawn(server);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let remote_bpa = RemoteBpa::new("http://127.0.0.1:54323".to_string());
+    let cla = Arc::new(DtnsendMockCla::default());
+    remote_bpa
+        .register_cla(
+            "dtnsend-mirror-test".into(),
+            cla.clone(),
+            None,
+            ClaInit::default(),
+        )
+        .await
+        .expect("CLA registration succeeds");
+
+    let sink = cla.sink.get().expect("CLA sink available");
+
+    // 1. Unsigned dtnsend -s dtn://f4mirror/chat
+    let (b1, raw1) = Builder::new(
+        "dtn://f4mirror/chat".parse().unwrap(),
+        "dtn://statb/chat".parse().unwrap(),
+    )
+    .with_payload("hello from dtnsend cli".as_bytes().into())
+    .with_lifetime(Duration::from_secs(3600))
+    .build(CreationTimestamp::now())
+    .unwrap();
+    let mut bytes1 = hardy_bpa::Bytes::from(raw1);
+    let verdict1 = sink.dispatch(None, None, &mut bytes1).await.unwrap();
+    assert!(matches!(verdict1, Acceptance::Accepted));
+
+    // 2. BIB-signed dtnsend -s dtn://f4mirror/chat
+    let key = KeyEntry {
+        id: "k-out".to_string(),
+        direction: Direction::Outbound,
+        pattern: "dtn://statb/*".to_string(),
+        secret: vec![0xAB; 32],
+        label: None,
+        created_at: "2026-12-06T00:00:00Z".to_string(),
+    };
+    let (b2_raw_bundle, b2_raw) = Builder::new(
+        "dtn://f4mirror/chat".parse().unwrap(),
+        "dtn://statb/chat".parse().unwrap(),
+    )
+    .with_payload("signed from dtnsend cli".as_bytes().into())
+    .with_lifetime(Duration::from_secs(3600))
+    .build(CreationTimestamp::now())
+    .unwrap();
+    let signed_raw = sign_bundle_with_key(&b2_raw_bundle, &b2_raw, &key, None).unwrap();
+    let mut bytes2 = hardy_bpa::Bytes::from(signed_raw);
+    let verdict2 = sink.dispatch(None, None, &mut bytes2).await.unwrap();
+    assert!(matches!(verdict2, Acceptance::Accepted));
+
+    // 3. Foreign /chat source -> must NOT appear in Chat UI
+    let (_b3, raw3) = Builder::new(
+        "dtn://other/chat".parse().unwrap(),
+        "dtn://statb/chat".parse().unwrap(),
+    )
+    .with_payload("relayed foreign chat".as_bytes().into())
+    .with_lifetime(Duration::from_secs(3600))
+    .build(CreationTimestamp::now())
+    .unwrap();
+    let mut bytes3 = hardy_bpa::Bytes::from(raw3);
+    let _ = sink.dispatch(None, None, &mut bytes3).await.unwrap();
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let client = reqwest::Client::new();
+    let res = client
+        .get("http://127.0.0.1:8890/api/chat/v1/messages?peer=dtn://statb/chat")
+        .send()
+        .await
+        .expect("chat messages query");
+    assert_eq!(res.status(), reqwest::StatusCode::OK);
+    let msgs: Vec<serde_json::Value> = res.json().await.expect("valid JSON");
+    assert_eq!(msgs.len(), 2);
+    assert_eq!(msgs[0]["id"], b1.primary.id.to_key());
+    assert_eq!(msgs[0]["auth_status"], "unsigned");
+    assert_eq!(msgs[1]["id"], b2_raw_bundle.primary.id.to_key());
+    assert_eq!(msgs[1]["auth_status"], "valid");
+
+    sink.unregister().await;
+    drop(cla);
+    s_handle.shutdown().await;
+}

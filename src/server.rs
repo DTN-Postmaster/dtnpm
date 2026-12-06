@@ -702,6 +702,7 @@ impl HamServer {
         };
 
         let service_tracker = ServiceTracker::new(bpa.clone());
+        service_tracker.set_outbound_chat_mirror(internal_storage.clone(), config.node_id.clone());
 
         // Keystore setup with 0600 file permissions
         let keystore = if config.storage.in_memory {
