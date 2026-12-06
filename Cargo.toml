@@ -19,14 +19,9 @@ cli = [
     "dep:base64",
     "dep:hex",
     "dep:regex",
-    "dep:reqwest",
-    "dep:rustls",
-    "dep:rustls-pki-types",
     "dep:sha2",
     "dep:sqlx",
-    "dep:tokio-rustls",
     "dep:toml",
-    "dep:webpki-roots",
 ]
 web-core = ["dep:dtnpm-web-core", "dep:axum"]
 cla-ltp = ["node", "dep:dtnpm-cla-ltp-kiss"]
@@ -164,15 +159,10 @@ base64 = { version = "0.22", optional = true }
 clap = { version = "4", features = ["derive", "env"], optional = true }
 hex = { version = "0.4", optional = true }
 regex = { version = "1", optional = true }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"], optional = true }
-rustls = { version = "0.23", optional = true }
-rustls-pki-types = { version = "1", optional = true }
 sha2 = { version = "0.10", optional = true }
 sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio", "macros", "time"], optional = true }
-tokio-rustls = { version = "0.26", optional = true }
 toml = { version = "0.8", optional = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "registry"], optional = true }
-webpki-roots = { version = "1.0", optional = true }
 
 [dev-dependencies]
 dtnpm-cla-ltp-kiss = { path = "../dtnpm-cla-ltp-kiss", default-features = false }
