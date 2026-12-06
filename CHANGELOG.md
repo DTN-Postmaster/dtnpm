@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0-rc.3] - 2026-12-06
+
+### Added
+- **Atlas Composite Neighbor Directory & `dtnatlas` CLI (ADR-0025)**: Added persistent `HeardStore` and `AtlasDirectory` (`dtnpm-core`), built-in `DtnpmAtlasService` (`dtn://<node>/atlas`) with Text/CBOR codecs and BPSec/rate-limit enforcement, `dtnatlas` CLI, `/api/v1/atlas` WebUI (`AtlasView`) with editable Target Peer dropdown, Mercury `MONITOR ON` passive beacon/RF call parsing, and `input.heard` injection into Rego `dtn.routing`/`dtn.egress` (`RegoAtlasProvider`).
+- **CSCL v02 & Mercury CLA Enhancements**: Implemented `draft-f4jxq-dtn-cscl-02` framing and link control, deferred disconnect drain (`until_drained`), HF timers, compact `HELLO`, telemetry bridge, `--ui` launcher, and defaulted manual CLA contact window duration to `180s`.
+- **Chat Routing Options & Outbound gRPC Mirroring**: Added `hop_limit`, `aprs_path`, `spray_quota`, and `status_reports` options to the Chat API/UI and generic bundle sender, and enabled outbound gRPC CLA chat bundle mirroring into local storage and SSE.
+- **Workspace Build & Documentation Gates**: Added recursive `scripts/fetch-deps.sh` and `Makefile` deps/build targets, plus `scripts/check-doc-links.py` integrated into `check-security.sh` pre-commit gates across all repositories.
+
+### Fixed / Hardened
+- **Security & Dependencies**: Migrated `rustls` from `ring` to `aws-lc-rs` (`>= 0.23.48`), dropped unused CLI TLS/`ring` dependencies, and updated `pin-project-lite` to `0.2.19` across repositories.
+- **Atlas & Mercury Monitor Hardening**: Resolved `HeardStore` lock deadlock, bounded CBOR/SQLite/reply sizes, added `UnregisterGuard` and concurrency semaphore in WebUI Atlas queries, validated untrusted RF fields, gated `MONITOR ON` on `monitor_beacons`, and ignored idle `WRONG` responses on legacy Mercury TNCs.
+- **Release CI & Documentation**: Fixed cross-platform `protoc`/`zigbuild` setup in `dtnpm-app-basket` release workflow and repaired broken documentation links across repositories.
+
 ## [0.3.0-rc.2] - 2026-12-04
 
 ### Added
