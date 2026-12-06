@@ -51,6 +51,7 @@ pub struct HamServer {
     internal_storage: InternalStorage,
     route_manager: Arc<RouteManager>,
     keystore: Arc<DirectionalKeyStore>,
+    atlas_directory: Arc<dtnpm_core::atlas::AtlasDirectory>,
     #[cfg(feature = "mod-rego-routing")]
     ansrvr_service: Option<Arc<dtnpm_mod_rego_routing::AnsrvrService>>,
     #[cfg(feature = "mod-rego-routing")]
@@ -393,6 +394,7 @@ impl HamServer {
                             })
                             .collect(),
                         cscl: Default::default(),
+                        monitor_beacons: true,
                     };
 
                     let cla = Arc::new(dtnpm_cla_mercury_arq::MercuryCla::new(m_cfg));
@@ -733,6 +735,42 @@ impl HamServer {
             (svc, svc_name)
         };
 
+        // Atlas HeardStore & composite AtlasDirectory (passive collection always active)
+        let atlas_cfg = dtnpm_core::atlas::AtlasConfig::from_yaml(&config.atlas);
+        let heard_store = if config.storage.in_memory {
+            Arc::new(dtnpm_core::heard_store::HeardStore::open_in_memory(
+                atlas_cfg.max_heard_entries,
+                atlas_cfg.heard_ttl_secs,
+            )?)
+        } else {
+            let heard_db = config.storage.effective_data_dir().join("atlas_heard.db");
+            Arc::new(dtnpm_core::heard_store::HeardStore::open(
+                &heard_db,
+                atlas_cfg.max_heard_entries,
+                atlas_cfg.heard_ttl_secs,
+            )?)
+        };
+        cla_manager.set_heard_store(heard_store.clone()).await;
+
+        #[cfg(feature = "mod-rego-routing")]
+        let routing_provider: Option<Arc<dyn dtnpm_core::atlas::AtlasRoutingProvider>> = {
+            rego_module.engine().set_heard_store(heard_store);
+            Some(Arc::new(dtnpm_mod_rego_routing::RegoAtlasProvider::new(
+                rego_module.engine().clone(),
+            )))
+        };
+        #[cfg(not(feature = "mod-rego-routing"))]
+        let routing_provider: Option<Arc<dyn dtnpm_core::atlas::AtlasRoutingProvider>> = None;
+
+        let atlas_directory = Arc::new(dtnpm_core::atlas::AtlasDirectory::new(
+            config.node_id.clone(),
+            config.callsign.clone(),
+            atlas_cfg,
+            cla_manager.clone(),
+            Some(route_manager.clone()),
+            routing_provider,
+        ));
+
         Ok(Self {
             config,
             bpa,
@@ -748,6 +786,7 @@ impl HamServer {
             internal_storage,
             route_manager,
             keystore,
+            atlas_directory,
             #[cfg(feature = "mod-rego-routing")]
             ansrvr_service,
             #[cfg(feature = "mod-rego-routing")]
@@ -784,6 +823,7 @@ impl HamServer {
             LogBuffer::global(),
             self.keystore.clone(),
         )
+        .with_atlas_directory(self.atlas_directory.clone())
         .with_capabilities(&modules);
         Ok((ctx, modules))
     }
@@ -834,6 +874,25 @@ impl HamServer {
             hardy_async::spawn!(self.tasks, "ansrvr_expiry_pruner", async move {
                 pruner_svc.run_expiry_pruner(cancel).await;
             });
+        }
+
+        // Register built-in Atlas directory service (dtn://<node>/atlas)
+        if self.atlas_directory.config().enabled {
+            let atlas_svc = Arc::new(crate::atlas_service::DtnpmAtlasService::new(
+                self.atlas_directory.clone(),
+                self.keystore.clone(),
+            ));
+            let atlas_id = hardy_bpv7::eid::Service::Dtn(
+                self.atlas_directory.config().service_name.clone().into(),
+            );
+            match self
+                .service_tracker
+                .register_service_with_type(atlas_id, atlas_svc, "Built-in Atlas")
+                .await
+            {
+                Ok(eid) => info!("Registered built-in Atlas service at EID: {}", eid),
+                Err(e) => warn!("Failed to register built-in Atlas service: {}", e),
+            }
         }
 
         // Start storage quota & expiration reaper

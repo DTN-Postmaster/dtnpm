@@ -35,6 +35,8 @@ pub use dtnpm_mod_senml::{
 };
 
 #[cfg(feature = "node")]
+pub mod atlas_service;
+#[cfg(feature = "node")]
 pub mod cla_runtime;
 #[cfg(feature = "node")]
 pub mod echo;

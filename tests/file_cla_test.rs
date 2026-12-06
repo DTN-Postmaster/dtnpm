@@ -195,6 +195,7 @@ async fn test_multiple_file_clas_aprs_alias_routing() {
         vec![
             ClaConfig {
                 name: "usb-club".to_string(),
+                advertise: true,
                 cla_type: ClaType::Other {
                     cla_type: "file-cla".to_string(),
                     config: json!({
@@ -212,6 +213,7 @@ async fn test_multiple_file_clas_aprs_alias_routing() {
             },
             ClaConfig {
                 name: "ext-bridge".to_string(),
+                advertise: true,
                 cla_type: ClaType::Other {
                     cla_type: "file".to_string(),
                     config: json!({
@@ -229,6 +231,7 @@ async fn test_multiple_file_clas_aprs_alias_routing() {
             },
             ClaConfig {
                 name: "ingest-spool".to_string(),
+                advertise: true,
                 cla_type: ClaType::Other {
                     cla_type: "file-cla".to_string(),
                     config: json!({
@@ -326,6 +329,7 @@ async fn test_file_cla_fails_startup_on_uncreatable_path() {
         "F4FAIL",
         vec![ClaConfig {
             name: "broken-usb".to_string(),
+            advertise: true,
             cla_type: ClaType::Other {
                 cla_type: "file-cla".to_string(),
                 config: json!({
@@ -359,6 +363,7 @@ async fn test_file_cla_rejects_unknown_config_field() {
         "F4TYPO",
         vec![ClaConfig {
             name: "typo-usb".to_string(),
+            advertise: true,
             cla_type: ClaType::Other {
                 cla_type: "file-cla".to_string(),
                 config: json!({
@@ -395,6 +400,7 @@ async fn test_file_cla_rejects_outbox_inbox_overlap_and_duplicate_outbox() {
         "F4LOOP",
         vec![ClaConfig {
             name: "loop-cla".to_string(),
+            advertise: true,
             cla_type: ClaType::Other {
                 cla_type: "file-cla".to_string(),
                 config: json!({
@@ -428,6 +434,7 @@ async fn test_file_cla_rejects_outbox_inbox_overlap_and_duplicate_outbox() {
         vec![
             ClaConfig {
                 name: "usb-1".to_string(),
+                advertise: true,
                 cla_type: ClaType::Other {
                     cla_type: "file-cla".to_string(),
                     config: json!({ "outbox": dup_out }),
@@ -441,6 +448,7 @@ async fn test_file_cla_rejects_outbox_inbox_overlap_and_duplicate_outbox() {
             },
             ClaConfig {
                 name: "usb-2".to_string(),
+                advertise: true,
                 cla_type: ClaType::Other {
                     cla_type: "file".to_string(),
                     config: json!({ "outbox": dup_out }),
@@ -713,6 +721,7 @@ async fn test_file_cla_rejects_shared_peer_inbox_within_same_cla() {
         "F4SHARE",
         vec![ClaConfig {
             name: "shared-usb".to_string(),
+            advertise: true,
             cla_type: ClaType::Other {
                 cla_type: "file-cla".to_string(),
                 config: json!({
@@ -751,6 +760,7 @@ async fn test_file_cla_enforces_max_bundle_size() {
         "F4ZERO",
         vec![ClaConfig {
             name: "zero-cap".to_string(),
+            advertise: true,
             cla_type: ClaType::Other {
                 cla_type: "file-cla".to_string(),
                 config: json!({
@@ -783,6 +793,7 @@ async fn test_file_cla_enforces_max_bundle_size() {
         "F4CAPNODE",
         vec![ClaConfig {
             name: "capped-usb".to_string(),
+            advertise: true,
             cla_type: ClaType::Other {
                 cla_type: "file-cla".to_string(),
                 config: json!({
@@ -841,6 +852,7 @@ async fn test_file_cla_creates_spool_dirs_with_0700_permissions() {
         "F4PERM",
         vec![ClaConfig {
             name: "perm-usb".to_string(),
+            advertise: true,
             cla_type: ClaType::Other {
                 cla_type: "file-cla".to_string(),
                 config: json!({
@@ -880,6 +892,7 @@ async fn test_file_cla_creates_spool_dirs_with_0700_permissions() {
         "F4BAD",
         vec![ClaConfig {
             name: "stray-cla".to_string(),
+            advertise: true,
             cla_type: ClaType::Other {
                 cla_type: "file-cla".to_string(),
                 config: json!({
@@ -913,6 +926,7 @@ async fn test_file_cla_rejects_dangerous_and_refused_paths() {
         "F4EMPTY",
         vec![ClaConfig {
             name: "empty-cla".to_string(),
+            advertise: true,
             cla_type: ClaType::Other {
                 cla_type: "file-cla".to_string(),
                 config: json!({ "outbox": "" }),
@@ -936,6 +950,7 @@ async fn test_file_cla_rejects_dangerous_and_refused_paths() {
         "F4DOT",
         vec![ClaConfig {
             name: "dot-cla".to_string(),
+            advertise: true,
             cla_type: ClaType::Other {
                 cla_type: "file-cla".to_string(),
                 config: json!({ "outbox": "." }),
@@ -960,6 +975,7 @@ async fn test_file_cla_rejects_dangerous_and_refused_paths() {
         "F4DATA",
         vec![ClaConfig {
             name: "data-cla".to_string(),
+            advertise: true,
             cla_type: ClaType::Other {
                 cla_type: "file-cla".to_string(),
                 config: json!({ "outbox": data_dir }),
@@ -988,6 +1004,7 @@ async fn test_file_cla_rejects_dangerous_and_refused_paths() {
         vec![
             ClaConfig {
                 name: "first-cla".to_string(),
+                advertise: true,
                 cla_type: ClaType::Other {
                     cla_type: "file-cla".to_string(),
                     config: json!({ "outbox": first_out }),
@@ -1001,6 +1018,7 @@ async fn test_file_cla_rejects_dangerous_and_refused_paths() {
             },
             ClaConfig {
                 name: "refused-cla".to_string(),
+                advertise: true,
                 cla_type: ClaType::Other {
                     cla_type: "file-cla".to_string(),
                     config: json!({ "outbox": refused_out }),
@@ -1026,6 +1044,7 @@ async fn test_file_cla_rejects_dangerous_and_refused_paths() {
             "F4DANG",
             vec![ClaConfig {
                 name: "dangerous-cla".to_string(),
+                advertise: true,
                 cla_type: ClaType::Other {
                     cla_type: "file-cla".to_string(),
                     config: json!({ "outbox": dangerous }),
@@ -1111,6 +1130,7 @@ async fn test_file_cla_rejects_non_object_config_payload() {
         "F4NONOBJ",
         vec![ClaConfig {
             name: "bad-payload".to_string(),
+            advertise: true,
             cla_type: ClaType::Other {
                 cla_type: "file-cla".to_string(),
                 config: json!(["not", "an", "object"]),
@@ -1153,6 +1173,7 @@ async fn test_file_cla_rejects_permissive_dir_unless_opted_in() {
         "F4STRICT",
         vec![ClaConfig {
             name: "permissive-usb".to_string(),
+            advertise: true,
             cla_type: ClaType::Other {
                 cla_type: "file-cla".to_string(),
                 config: json!({
@@ -1182,6 +1203,7 @@ async fn test_file_cla_rejects_permissive_dir_unless_opted_in() {
         "F4OPTIN",
         vec![ClaConfig {
             name: "permissive-usb".to_string(),
+            advertise: true,
             cla_type: ClaType::Other {
                 cla_type: "file-cla".to_string(),
                 config: json!({
@@ -1303,6 +1325,7 @@ async fn test_file_cla_startup_sweep_and_corrupt_bundle_disposal() {
         "F4SWEEP",
         vec![ClaConfig {
             name: "sweep-usb".to_string(),
+            advertise: true,
             cla_type: ClaType::Other {
                 cla_type: "file-cla".to_string(),
                 config: json!({

@@ -114,6 +114,7 @@ pub fn spawn_mercury_telemetry_bridge(
     cla_name: String,
 ) {
     let mut events = cla.subscribe_events();
+    let mut heard_rx = cla.subscribe_heard();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         let mut last_in_flight: Option<dtnpm_core::cla_supervisor::InFlightTransferDto> = None;
@@ -135,6 +136,35 @@ pub fn spawn_mercury_telemetry_bridge(
                                 .await;
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                heard = heard_rx.recv() => {
+                    match heard {
+                        Ok(h) => {
+                            let source = match h.kind {
+                                dtnpm_cla_mercury_arq::MercuryHeardKind::Beacon => {
+                                    dtnpm_core::heard_store::HeardSource::Beacon
+                                }
+                                dtnpm_cla_mercury_arq::MercuryHeardKind::Call
+                                | dtnpm_cla_mercury_arq::MercuryHeardKind::Cq => {
+                                    dtnpm_core::heard_store::HeardSource::PassiveRf
+                                }
+                            };
+                            let mut obs = dtnpm_core::heard_store::HeardObservation::new(
+                                h.callsign,
+                                cla_name.clone(),
+                                "mercury-arq",
+                                source,
+                            );
+                            obs.freq_hz = h.freq_hz;
+                            obs.grid = h.grid;
+                            obs.bw_hz = h.bw_hz;
+                            obs.snr_db = h.snr_db;
+                            obs.mode = Some(h.mode);
+                            cla_manager.record_heard(obs).await;
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {}
                     }
                 }
                 _ = tick.tick() => {
@@ -512,6 +542,36 @@ impl PeerObserver for ClaProgressObserver {
     fn on_peer_up(&self, cla_name: &str, cla_type: &str, addr: &ClaAddress, node_ids: &[NodeId]) {
         if let Some(ref inner) = self.inner {
             inner.on_peer_up(cla_name, cla_type, addr, node_ids);
+        }
+        let source = if cla_type.eq_ignore_ascii_case("tcpclv4") {
+            dtnpm_core::heard_store::HeardSource::Connected
+        } else {
+            dtnpm_core::heard_store::HeardSource::Session
+        };
+        let callsign = match addr {
+            ClaAddress::Private(bytes) => std::str::from_utf8(bytes)
+                .ok()
+                .map(|s| s.trim().to_ascii_uppercase())
+                .filter(|s| !s.is_empty()),
+            _ => None,
+        }
+        .or_else(|| {
+            node_ids.first().map(|n| match n {
+                NodeId::Dtn(d) => d.node_name.to_ascii_uppercase(),
+                other => other.to_string(),
+            })
+        });
+        if let Some(call) = callsign {
+            let mut obs =
+                dtnpm_core::heard_store::HeardObservation::new(call, cla_name, cla_type, source);
+            obs.node_id = node_ids.first().map(ToString::to_string);
+            obs.verified = true;
+            let mgr = self.cla_manager.clone();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    mgr.record_heard(obs).await;
+                });
+            }
         }
     }
 
@@ -895,6 +955,7 @@ impl ClaEngineFactory for HamClaEngineFactory {
                         })
                         .collect(),
                     cscl: Default::default(),
+                    monitor_beacons: true,
                 };
                 let cla = Arc::new(dtnpm_cla_mercury_arq::MercuryCla::new(m_cfg));
                 let init = cla.cla_init();

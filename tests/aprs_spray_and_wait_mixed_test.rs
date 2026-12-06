@@ -53,6 +53,7 @@ fn make_node_config(
         }),
         clas: vec![ClaConfig {
             name: "tcpcl-mixed".to_string(),
+            advertise: true,
             cla_type: ClaType::TcpClv4(Tcpclv4HamConfig {
                 address: Some(format!("127.0.0.1:{tcp_port}").parse().expect("tcp addr")),
                 listeners: None,
@@ -416,6 +417,7 @@ fn make_route_free_node(
         }),
         clas: vec![ClaConfig {
             name: format!("tcpcl-{}", callsign.to_ascii_lowercase()),
+            advertise: true,
             cla_type: ClaType::TcpClv4(Tcpclv4HamConfig {
                 address: Some(format!("127.0.0.1:{tcp_port}").parse().expect("tcp addr")),
                 listeners: None,

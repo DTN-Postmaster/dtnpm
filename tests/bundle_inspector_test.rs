@@ -245,6 +245,7 @@ async fn test_in_memory_bundle_inspector_and_connect_peer() {
 
     config.clas.push(dtnpm::config::cla::ClaConfig {
         name: "tcpcl-stata".to_string(),
+        advertise: true,
         cla_type: dtnpm::config::cla::ClaType::TcpClv4(dtnpm::config::cla::Tcpclv4HamConfig {
             address: Some("127.0.0.1:0".parse().unwrap()),
             require_tls: Some(false),
@@ -348,6 +349,7 @@ async fn test_mercury_arq_peer_registered_in_cla_manager_and_connect_endpoint() 
 
     config.clas.push(dtnpm::config::cla::ClaConfig {
         name: "mercury-hf".to_string(),
+        advertise: true,
         cla_type: dtnpm::config::cla::ClaType::MercuryArq(
             dtnpm::config::cla::MercuryArqHamConfig {
                 my_callsign: Some("F4JXQ-2".to_string()),

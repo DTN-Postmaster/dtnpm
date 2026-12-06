@@ -792,6 +792,7 @@ mod tests {
             schedule: None,
             aliases: Vec::new(),
             enabled: true,
+            advertise: true,
             modem_process: None,
             cat_control: None,
         }

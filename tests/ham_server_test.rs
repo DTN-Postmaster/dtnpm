@@ -22,6 +22,7 @@ async fn test_ham_server_in_memory_startup() {
     // 1. Add TCPCLv4 CLA with amateur radio compliance (require_tls: false)
     config.clas.push(ClaConfig {
         name: "ham-tcpcl".to_string(),
+        advertise: true,
         cla_type: ClaType::TcpClv4(Tcpclv4HamConfig {
             address: Some("127.0.0.1:0".parse().unwrap()),
             require_tls: Some(false),
@@ -38,6 +39,7 @@ async fn test_ham_server_in_memory_startup() {
     // 2. Add LTP CLA with UDP transport via generic ClaType::Other
     config.clas.push(ClaConfig {
         name: "ham-ltp".to_string(),
+        advertise: true,
         cla_type: ClaType::Other {
             cla_type: "ltp".to_string(),
             config: serde_json::json!({
@@ -59,6 +61,7 @@ async fn test_ham_server_in_memory_startup() {
     // 3. Add HQFBP CLA with UDP transport via generic ClaType::Other
     config.clas.push(ClaConfig {
         name: "ham-hqfbp".to_string(),
+        advertise: true,
         cla_type: ClaType::Other {
             cla_type: "hqfbp".to_string(),
             config: serde_json::json!({

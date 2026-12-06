@@ -45,6 +45,7 @@ fn make_route_free_chain_node(
         }),
         clas: vec![ClaConfig {
             name: format!("tcpcl-{}", callsign.to_ascii_lowercase()),
+            advertise: true,
             cla_type: ClaType::TcpClv4(Tcpclv4HamConfig {
                 address: Some(format!("127.0.0.1:{tcp_port}").parse().expect("tcp addr")),
                 listeners: None,

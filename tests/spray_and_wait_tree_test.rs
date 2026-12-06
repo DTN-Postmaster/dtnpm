@@ -48,6 +48,7 @@ fn make_node_config(
         },
         clas: vec![ClaConfig {
             name: "tcpcl-tree".to_string(),
+            advertise: true,
             cla_type: ClaType::TcpClv4(Tcpclv4HamConfig {
                 address: Some(format!("127.0.0.1:{tcp_port}").parse().expect("tcp addr")),
                 listeners: None,
