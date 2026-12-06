@@ -161,10 +161,214 @@ async fn test_atlas_service_text_cbor_exclusions_and_rate_limit() {
     assert_eq!(snap.heard.len(), 1);
     assert_eq!(snap.heard[0].callsign, "K6ORJ");
 
-    // 4. Verify APRS/TREB helper compiles cleanly in integration context
-    let builder = Builder::new(client_eid, atlas_eid);
+    // 4. Malformed CBOR is dropped silently; malformed text receives ERR
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    sink.send(
+        atlas_eid.clone(),
+        hardy_bpa::Bytes::from_static(&[0xa1, 0x01, 0x18, 0x63]), // invalid CBOR query kind 99
+        Duration::from_secs(30),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), rx.recv())
+            .await
+            .is_err()
+    );
+
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    sink.send(
+        atlas_eid.clone(),
+        hardy_bpa::Bytes::from_static(b"BOGUSCMD"),
+        Duration::from_secs(30),
+        None,
+    )
+    .await
+    .unwrap();
+    let err_reply = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(String::from_utf8(err_reply).unwrap().starts_with("ERR "));
+
+    // 5. Verify APRS/TREB round-trip delivery
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let builder = Builder::new(client_eid, atlas_eid).with_lifetime(Duration::from_secs(30));
     let builder = apply_routing_extensions(builder, None, Some("VHF2-2"), None).unwrap();
-    let _builder = attach_empty_treb(builder).unwrap();
+    let builder = attach_empty_treb(builder).unwrap();
+    let (_treb_bundle, treb_bytes) = builder
+        .with_payload(std::borrow::Cow::Borrowed(b"SUMMARY"))
+        .build(hardy_bpv7::creation_timestamp::CreationTimestamp::now())
+        .unwrap();
+    let sender_cla = Arc::new(dtnpm_core::NoopSenderCla::default());
+    bpa.register_cla(
+        "atlas-test-treb-sender".to_string(),
+        sender_cla.clone(),
+        None,
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    let cla_sink = sender_cla.sink.get().unwrap();
+    let _ = cla_sink
+        .dispatch(
+            None,
+            None,
+            &mut hardy_bpa::Bytes::from(treb_bytes.into_vec()),
+        )
+        .await
+        .unwrap();
+    cla_sink.unregister().await;
+    let treb_reply = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        String::from_utf8(treb_reply)
+            .unwrap()
+            .contains("ATLAS v1 dtn://f4test/")
+    );
+
+    sink.unregister().await;
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn test_atlas_service_bpsec_strict_policy_and_signed_reply() {
+    use dtnpm_core::security::{
+        Direction, DirectionalKeyStore, KeyEntry, VerifyPolicy, sign_bundle_with_key,
+    };
+
+    let shared_secret = vec![0x42u8; 32];
+    let server_ks = DirectionalKeyStore::empty();
+    server_ks.set_policy(VerifyPolicy::Strict).unwrap();
+    server_ks
+        .add_key(
+            Direction::Inbound,
+            "dtn://f4strict/**".to_string(),
+            shared_secret.clone(),
+            Some("client-hmac".to_string()),
+        )
+        .unwrap();
+    server_ks
+        .add_key(
+            Direction::Outbound,
+            "dtn://f4strict/**".to_string(),
+            shared_secret.clone(),
+            Some("server-hmac".to_string()),
+        )
+        .unwrap();
+    let server_ks = Arc::new(server_ks);
+
+    let config = HamConfig {
+        callsign: Some("F4STRICT".to_string()),
+        node_id: "dtn://f4strict/".to_string(),
+        storage: StorageConfig {
+            in_memory: true,
+            ..Default::default()
+        },
+        atlas: AtlasYamlConfig {
+            enabled: true,
+            rate_limit_secs: 0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let server = HamServer::new(config).await.unwrap();
+    let bpa = server.bpa().clone();
+    let cla_mgr = server.cla_manager().clone();
+    let dir = Arc::new(dtnpm_core::atlas::AtlasDirectory::new(
+        "dtn://f4strict/",
+        Some("F4STRICT".to_string()),
+        dtnpm_core::atlas::AtlasConfig {
+            rate_limit_secs: 0,
+            ..Default::default()
+        },
+        cla_mgr,
+        None,
+        None,
+    ));
+    let strict_svc = Arc::new(dtnpm::atlas_service::DtnpmAtlasService::new(dir, server_ks));
+    let _atlas_eid = bpa
+        .register_service(Bpv7Service::Dtn("atlas-strict".into()), strict_svc)
+        .await
+        .unwrap();
+
+    let server_handle = tokio::spawn(async move { server.run().await });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(4);
+    let client = Arc::new(TestClientApp {
+        sink: OnceCell::new(),
+        rx: tx,
+    });
+    let client_eid = bpa
+        .register_application(
+            Bpv7Service::Dtn("atlas-strict-client".into()),
+            client.clone(),
+        )
+        .await
+        .unwrap();
+    let target_eid: Eid = "dtn://f4strict/atlas-strict".parse().unwrap();
+
+    // 1. Unsigned request under Strict policy must be dropped
+    let sink = client.sink.get().unwrap();
+    sink.send(
+        target_eid.clone(),
+        hardy_bpa::Bytes::from_static(b"SUMMARY"),
+        Duration::from_secs(30),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), rx.recv())
+            .await
+            .is_err()
+    );
+
+    // 2. Signed request with matching key must succeed
+    let builder = Builder::new(client_eid, target_eid).with_lifetime(Duration::from_secs(30));
+    let (req_bundle, req_raw) = builder
+        .with_payload(std::borrow::Cow::Borrowed(b"SUMMARY"))
+        .build(hardy_bpv7::creation_timestamp::CreationTimestamp::now())
+        .unwrap();
+    let key_entry = KeyEntry {
+        id: "client-hmac".to_string(),
+        direction: Direction::Outbound,
+        pattern: "dtn://f4strict/**".to_string(),
+        label: None,
+        secret: shared_secret,
+        created_at: "2026-12-06T00:00:00Z".to_string(),
+    };
+    let signed_wire = sign_bundle_with_key(&req_bundle, &req_raw, &key_entry, None).unwrap();
+    let sender_cla = Arc::new(dtnpm_core::NoopSenderCla::default());
+    bpa.register_cla(
+        "atlas-strict-sender".to_string(),
+        sender_cla.clone(),
+        None,
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    let cla_sink = sender_cla.sink.get().unwrap();
+    let _ = cla_sink
+        .dispatch(None, None, &mut hardy_bpa::Bytes::from(signed_wire))
+        .await
+        .unwrap();
+    cla_sink.unregister().await;
+
+    let reply = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        String::from_utf8(reply)
+            .unwrap()
+            .contains("ATLAS v1 dtn://f4strict/")
+    );
 
     sink.unregister().await;
     server_handle.abort();

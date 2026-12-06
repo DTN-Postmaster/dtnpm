@@ -394,7 +394,7 @@ impl HamServer {
                             })
                             .collect(),
                         cscl: Default::default(),
-                        monitor_beacons: true,
+                        monitor_beacons: mercury_cfg.monitor_beacons,
                     };
 
                     let cla = Arc::new(dtnpm_cla_mercury_arq::MercuryCla::new(m_cfg));
@@ -493,7 +493,7 @@ impl HamServer {
                         cla_manager.clone(),
                         cla_config.name.clone(),
                     );
-                    (cla, init, "mercury_arq", runtime_handle)
+                    (cla, init, "mercury-arq", runtime_handle)
                 }
 
                 #[cfg(not(feature = "cla-mercury"))]

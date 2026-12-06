@@ -28,3 +28,4 @@ This directory contains records of the major architectural and design decisions 
 22. [ADR 22: Security Hardening, IAM Enforcement & EU CRA Alignment](0022-security-hardening-and-cra-compliance.md)
 23. [ADR 23: File-Based CLA Integration, Security Boundaries, and Sneakernet Spooling](0023-file-based-cla-security-and-sneakernet-spooling.md)
 24. [ADR 24: CLA Runtime Supervisor, Live Operation Cockpit, and Generic KISS Hardware Abstraction](0024-cla-runtime-supervisor-live-cockpit-and-kiss-hardware-abstraction.md)
+25. [ADR 25: Atlas Composite Neighbor Directory, Mercury Monitor Integration, and `dtnatlas` CLI](0025-atlas-neighbor-directory-and-dtnatlas.md)

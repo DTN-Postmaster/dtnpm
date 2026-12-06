@@ -63,7 +63,7 @@ Every agent and developer working on this repository MUST integrate the followin
 3. **Robustness and Resource Bounding**:
    - Always bound memory allocations, stream reads (`.take()`), concurrent process semaphores, and peer tracking tables.
    - Prevent Denial-of-Service (DoS) attacks via memory exhaustion (OOM) or CPU saturation.
-5. **Mandatory Test Authoring (Non-Regression Policy)**:
+4. **Mandatory Test Authoring (Non-Regression Policy)**:
    - **No feature or bugfix is complete without tests**:
      - Every new Rust module, codec, store, or DTN service MUST include unit tests AND an end-to-end integration test covering every exposed HTTP verb (`GET`/`POST`/`PUT`/`DELETE`) and DTN service endpoint (including `dtn://`-only stations, not just `ipn:`).
      - Every new WebUI view, sub-tab, form, popover, or interactive control MUST add or extend a Playwright E2E spec in `../dtnpm-web-core/ui/tests/` asserting every rendered section and interactive flow, and `pnpm test:e2e` MUST be run before completion.

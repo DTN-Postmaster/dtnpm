@@ -118,6 +118,7 @@ pub fn spawn_mercury_telemetry_bridge(
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         let mut last_in_flight: Option<dtnpm_core::cla_supervisor::InFlightTransferDto> = None;
+        let mut heard_closed = false;
 
         loop {
             tokio::select! {
@@ -138,7 +139,7 @@ pub fn spawn_mercury_telemetry_bridge(
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
                 }
-                heard = heard_rx.recv() => {
+                heard = heard_rx.recv(), if !heard_closed => {
                     match heard {
                         Ok(h) => {
                             let source = match h.kind {
@@ -164,7 +165,9 @@ pub fn spawn_mercury_telemetry_bridge(
                             cla_manager.record_heard(obs).await;
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            heard_closed = true;
+                        }
                     }
                 }
                 _ = tick.tick() => {
@@ -548,24 +551,31 @@ impl PeerObserver for ClaProgressObserver {
         } else {
             dtnpm_core::heard_store::HeardSource::Session
         };
-        let callsign = match addr {
-            ClaAddress::Private(bytes) => std::str::from_utf8(bytes)
-                .ok()
-                .map(|s| s.trim().to_ascii_uppercase())
-                .filter(|s| !s.is_empty()),
-            _ => None,
-        }
-        .or_else(|| {
-            node_ids.first().map(|n| match n {
-                NodeId::Dtn(d) => d.node_name.to_ascii_uppercase(),
-                other => other.to_string(),
+        let callsign = node_ids
+            .iter()
+            .find_map(|n| match n {
+                NodeId::Dtn(d) => Some(d.node_name.to_ascii_uppercase()),
+                _ => None,
             })
-        });
+            .or_else(|| match addr {
+                ClaAddress::Private(bytes) => std::str::from_utf8(bytes)
+                    .ok()
+                    .map(|s| s.trim().to_ascii_uppercase())
+                    .filter(|s| {
+                        !s.is_empty()
+                            && s.len() <= 16
+                            && s.bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                    }),
+                _ => None,
+            })
+            .or_else(|| node_ids.first().map(ToString::to_string));
         if let Some(call) = callsign {
             let mut obs =
                 dtnpm_core::heard_store::HeardObservation::new(call, cla_name, cla_type, source);
             obs.node_id = node_ids.first().map(ToString::to_string);
-            obs.verified = true;
+            // Peer session establishment via ClaObserver does not imply cryptographic authentication.
+            obs.verified = false;
             let mgr = self.cla_manager.clone();
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn(async move {
@@ -842,12 +852,9 @@ impl ClaEngineFactory for HamClaEngineFactory {
     async fn build_and_register(
         &self,
         cfg: &ClaConfig,
-        #[cfg_attr(
-            not(any(feature = "cla-mercury", feature = "cla-hqfbp")),
-            allow(unused_variables)
-        )]
         root_callsign: Option<&str>,
     ) -> anyhow::Result<ClaBuiltRuntime> {
+        let _ = root_callsign;
         let bpa = self
             .bpa
             .get()
@@ -955,7 +962,7 @@ impl ClaEngineFactory for HamClaEngineFactory {
                         })
                         .collect(),
                     cscl: Default::default(),
-                    monitor_beacons: true,
+                    monitor_beacons: mercury_cfg.monitor_beacons,
                 };
                 let cla = Arc::new(dtnpm_cla_mercury_arq::MercuryCla::new(m_cfg));
                 let init = cla.cla_init();
@@ -984,7 +991,7 @@ impl ClaEngineFactory for HamClaEngineFactory {
                     self.cla_manager.clone(),
                     cfg.name.clone(),
                 );
-                (cla, init, "mercury_arq", handle)
+                (cla, init, "mercury-arq", handle)
             }
             #[cfg(not(feature = "cla-mercury"))]
             ClaType::MercuryArq(_) => {
