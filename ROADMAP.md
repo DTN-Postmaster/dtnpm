@@ -2,7 +2,7 @@
 
 ## 1. Executive Summary & Vision
 
-The objective of this roadmap is to elevate the web application of **`dtn-hdy-ham`** to offer full user-facing feature parity with the companion native mobile application [**`dtn-android-messenger`**](../dtn-android-messenger/README.md).
+The objective of this roadmap is to elevate the web application of **`dtn-hdy-ham`** to offer full user-facing feature parity with the companion native mobile application **`dtn-android-messenger`**.
 
 `dtn-android-messenger` provides amateur radio operators with an intuitive mobile terminal for Delay/Disruption-Tolerant Networking (DTN BPv7 - RFC 9171), featuring:
 * A conversation-based **Chat service** (`dtn://<callsign>/chat`).

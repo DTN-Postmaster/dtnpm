@@ -1,6 +1,6 @@
 # dtnpm — DTN Postmaster
 
-Modular assembly repository for **DTN Postmaster** (`dtnpm`), combining [`dtnpm-core`](../dtnpm-core), Convergence Layer Adapters, [`dtnpm-web-core`](../dtnpm-web-core), fullstack application modules, the `dtnpm` BPA daemon, and standalone DTN CLI utilities.
+Modular assembly repository for **DTN Postmaster** (`dtnpm`), combining [`dtnpm-core`](https://github.com/DTN-Postmaster/dtnpm-core), Convergence Layer Adapters, [`dtnpm-web-core`](https://github.com/DTN-Postmaster/dtnpm-web-core), fullstack application modules, the `dtnpm` BPA daemon, and standalone DTN CLI utilities.
 
 ## Web Console Screenshots
 
@@ -20,14 +20,14 @@ Modular assembly repository for **DTN Postmaster** (`dtnpm`), combining [`dtnpm-
 
 | Crate | Purpose |
 | --- | --- |
-| [`dtnpm-core`](../dtnpm-core) | Configuration, SQLite storage, routing, CLA manager, BPsec keystore, `BpaClient` |
-| [`dtnpm-cla-ltp-kiss`](../dtnpm-cla-ltp-kiss) | LTP (RFC 5326 / RFC 7122) engine & UDP/KISS CLA |
-| [`dtnpm-cla-hqfbp-kiss`](../dtnpm-cla-hqfbp-kiss) | HQFBP over KISS TCP / Serial / UDP CLA |
-| [`dtnpm-cla-mercury-arq`](../dtnpm-cla-mercury-arq) | Mercury HF Connected ARQ CLA |
-| [`dtnpm-web-core`](../dtnpm-web-core) | Axum WebUI server, `WebModule` plugin trait, `/api/capabilities`, Preact shell |
-| [`dtnpm-mod-chat`](../dtnpm-mod-chat) | Fullstack DTN Chat module (`/api/chat/v1/...`) |
-| [`dtnpm-mod-files`](../dtnpm-mod-files) | Fullstack DTN File Transfer module (`/api/files/v1/...`) |
-| [`dtnpm-mod-senml`](../dtnpm-mod-senml) | Fullstack DTN SenML RFC 8428 telemetry module (`/api/senml/v1/...`) |
+| [`dtnpm-core`](https://github.com/DTN-Postmaster/dtnpm-core) | Configuration, SQLite storage, routing, CLA manager, BPsec keystore, `BpaClient` |
+| [`dtnpm-cla-ltp-kiss`](https://github.com/DTN-Postmaster/dtnpm-cla-ltp-kiss) | LTP (RFC 5326 / RFC 7122) engine & UDP/KISS CLA |
+| [`dtnpm-cla-hqfbp-kiss`](https://github.com/DTN-Postmaster/dtnpm-cla-hqfbp-kiss) | HQFBP over KISS TCP / Serial / UDP CLA |
+| [`dtnpm-cla-mercury-arq`](https://github.com/DTN-Postmaster/dtnpm-cla-mercury-arq) | Mercury HF Connected ARQ CLA |
+| [`dtnpm-web-core`](https://github.com/DTN-Postmaster/dtnpm-web-core) | Axum WebUI server, `WebModule` plugin trait, `/api/capabilities`, Preact shell |
+| [`dtnpm-mod-chat`](https://github.com/DTN-Postmaster/dtnpm-mod-chat) | Fullstack DTN Chat module (`/api/chat/v1/...`) |
+| [`dtnpm-mod-files`](https://github.com/DTN-Postmaster/dtnpm-mod-files) | Fullstack DTN File Transfer module (`/api/files/v1/...`) |
+| [`dtnpm-mod-senml`](https://github.com/DTN-Postmaster/dtnpm-mod-senml) | Fullstack DTN SenML RFC 8428 telemetry module (`/api/senml/v1/...`) |
 
 ## Cargo Feature Profiles
 

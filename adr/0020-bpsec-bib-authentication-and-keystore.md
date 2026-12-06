@@ -44,7 +44,7 @@ EID patterns support both `dtn://` and `ipn:` schemes with wildcard `*`. When mu
 - **Key Entry Disambiguation & Minimum Strength:** Requires at least 16 bytes of key material. Supports UTF-8 passphrases ($\ge 16$ bytes) and explicit hexadecimal keys (`0x`-prefixed or 64-character 256-bit hex), as well as an in-browser cryptographically secure random key generator (`crypto.getRandomValues`).
 
 ### 5. UI Integration in Configuration View
-- Integrated into [`ConfigView.tsx`](../dtn-hdy-ham/web/src/components/ConfigView.tsx) to avoid top-level navbar clutter.
+- Integrated into [`ConfigView.tsx`](https://github.com/DTN-Postmaster/dtnpm-web-core/blob/main/ui/src/components/ConfigView.tsx) to avoid top-level navbar clutter.
 - Provides a dedicated *Security & BPSec Keys* card with separate tables for Outbound and Inbound keys, policy switcher, and a key addition modal.
 
 ## Consequences

@@ -10,6 +10,7 @@ Provide the standalone `dtnpm` BPA daemon, the interactive configuration assista
 - **English by Default (Docs & UI)**:
   - **Documentation**: English must be used for all documentation, unless the file is suffixed with `.fr.md` or another language is explicitly requested in the prompt.
   - **User Interface (100% English)**: Every user-facing string in the WebUI (`dtnpm-web-core`, `dtnpm-mod-*`, `template-dtnpm-mod`) and CLI/error messages MUST be written in English — including navigation tabs, headings, form labels, placeholders, buttons, badges, `title` tooltips, `aria-label` attributes, status banners, `alert()`/`confirm()` prompts, and Playwright E2E test assertions. Never leave or introduce French or mixed-language copy in UI components or templates.
+  - **GitHub-Valid Documentation Links**: All Markdown links must be valid once published on GitHub — never use `file://` URIs, OS-absolute paths, untracked/gitignored targets, or relative `../` paths that escape the repository root (use full `https://github.com/DTN-Postmaster/...` URLs for cross-repo references, and keep `#heading` anchors valid). Enforced in `pre-commit` via `./scripts/check-doc-links.py`.
 
 ## 🧭 WebUI Navigation & Sub-Tab Architecture
 
@@ -87,6 +88,7 @@ Before ANY task finalization or commit proposal, you must run:
   - `pnpm build` and `pnpm test:e2e` inside `../dtnpm-web-core/ui` (and `pnpm test:e2e` in modified `../dtnpm-mod-*/ui` directories with Playwright suites)
   - Verify zero non-English UI strings remain across touched `.ts`/`.tsx`/`.html` files and Playwright assertions
 - **Full Security Audit**: `./scripts/check-security.sh --strict`
+- **Documentation Links**: `python3 ./scripts/check-doc-links.py .` (or `make check-links` at workspace root)
 - **Code Coverage**: `./scripts/check-coverage.sh --summary-only`
 - **Install Local Git Hooks**: `./scripts/install-hooks.sh`
 

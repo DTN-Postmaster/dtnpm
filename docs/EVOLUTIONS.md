@@ -7,7 +7,7 @@ This document catalogs functional, architectural, and ergonomic evolution propos
 ## 1. Migration of the Markdown Engine to a Proven Library (`marked` + `DOMPurify`)
 
 ### Description and Use Case
-Replace the custom regex parser ([`markdown.ts`](file:///home/loic/projets/dtn-hdy-utils/dtn-hdy-ham/web/src/utils/markdown.ts)) with the standard `marked` engine paired with the `DOMPurify` HTML sanitizer inside the Preact UI (`dtn-hdy-ham/web`).
+Replace the custom regex parser ([`markdown.ts`](https://github.com/DTN-Postmaster/dtnpm-web-core/blob/main/ui/src/utils/markdown.ts)) with the standard `marked` engine paired with the `DOMPurify` HTML sanitizer inside the Preact UI (`dtn-hdy-ham/web`).
 
 ### Expected Benefits
 - **Strict CommonMark / GitHub Flavored Markdown (GFM) compliance**: Native, reliable support for tables, nested lists, blockquotes (`>`), complex links with nested parentheses, and adjacent punctuation.
@@ -98,7 +98,7 @@ Display the list of contained files (directory tree, individual sizes) in the de
 ## 6. Markdown Input Assistant Toolbar in Chat
 
 ### Description and Use Case
-Add an ergonomic mini-toolbar above the Chat text input ([`ChatView.tsx`](file:///home/loic/projets/dtn-hdy-utils/dtn-hdy-ham/web/src/components/ChatView.tsx)) offering shortcuts: Bold (`**`), Italic (`*`), Code (`` ` ``), Markdown Link (`[name](url)`), and quick insertion of an EID identifier (`dtn://...`).
+Add an ergonomic mini-toolbar above the Chat text input ([`ChatView.tsx`](https://github.com/DTN-Postmaster/dtnpm-mod-chat/blob/main/ui/src/ChatView.tsx)) offering shortcuts: Bold (`**`), Italic (`*`), Code (`` ` ``), Markdown Link (`[name](url)`), and quick insertion of an EID identifier (`dtn://...`).
 
 ### Expected Benefits
 - Reduces Markdown syntax typing errors on mobile or field touchscreens.
