@@ -1,8 +1,8 @@
-# Roadmap: Aligning `dtn-hdy-ham` with `dtn-android-messenger`
+# Roadmap: DTN Postmaster (`dtnpm`)
 
 ## 1. Executive Summary & Vision
 
-The objective of this roadmap is to elevate the web application of **`dtn-hdy-ham`** to offer full user-facing feature parity with the companion native mobile application **`dtn-android-messenger`**.
+The objective of this roadmap is to elevate **DTN Postmaster (`dtnpm`)** (formerly `dtn-hdy-ham`, currently at **`v0.3.0-rc.3`**) to offer full user-facing feature parity with the companion native mobile application **`dtn-android-messenger`**, while extending it with amateur-radio routing, enterprise security, and live CLA operations.
 
 `dtn-android-messenger` provides amateur radio operators with an intuitive mobile terminal for Delay/Disruption-Tolerant Networking (DTN BPv7 - RFC 9171), featuring:
 * A conversation-based **Chat service** (`dtn://<callsign>/chat`).
@@ -10,7 +10,7 @@ The objective of this roadmap is to elevate the web application of **`dtn-hdy-ha
 * A live **SenML Telemetry Dashboard** (RFC 8428) displaying real-time IoT and sensor values with custom labels and historical graphs.
 * Dynamic management of **Local Services**, **Static Routes**, **Convergence Layer Adapters**, and **BPSec BIB HMAC-SHA256 authentication** (RFC 9103).
 
-By combining `dtn-hdy-ham`'s high-performance in-process Rust BPA (`hardy`), its amateur radio CLAs (LTP, HQFBP, Mercury ARQ, TCPCLv4), and a modern responsive web frontend (Vite + Preact + Tailwind CSS), operators will enjoy a cross-platform desktop and mobile web interface with zero installation overhead.
+By combining `dtnpm`'s high-performance in-process Rust BPA (`hardy`), its amateur radio CLAs (LTP, HQFBP, Mercury ARQ, TCPCLv4, File CLA), and a modern responsive web frontend (Vite + Preact + Tailwind CSS), operators enjoy a cross-platform desktop and mobile web interface with zero installation overhead.
 
 ---
 
@@ -18,8 +18,8 @@ By combining `dtn-hdy-ham`'s high-performance in-process Rust BPA (`hardy`), its
 
 | Feature / Domain | `dtn-android-messenger` (Kotlin/Compose) | `dtn-hdy-ham` Current State | Target in `dtn-hdy-ham` Web Console |
 | :--- | :--- | :--- | :--- |
-| **Configuration Dashboard** | Read/write settings in SQLite Room DB | **Delivered (WP1)**: Read-only active config cards & JSON inspector | WP6: Add interactive runtime configuration |
-| **Generic Bundle Sending** | Dedicated screen for text & files | **Delivered (WP1/WP7)**: REST API & Form for text, file attachments & voice notes | Enhanced with BPSec flags & preview |
+| **Configuration Dashboard** | Read/write settings in SQLite Room DB | **Delivered (ADR-0024)**: Interactive CLA configuration & Live Cockpit, dynamic routes, BPSec vault, Rego editor, IAM | Complete (except dynamic custom service registration) |
+| **Generic Bundle Sending** | Dedicated screen for text & files | **Delivered (WP1/WP7)**: REST API & Form for text, files, voice notes, routing options (`hop_limit`, `aprs_path`, `spray_quota`, `status_reports`) & BPSec signing | Complete parity with mobile app |
 | **Bundle Storage & Inspection** | Registry of all bundles (inbox, outbox, delivered) + detail view | **Delivered (WP2)**: Storage listing, metadata inspector, hex dump & multi-format preview | Complete parity with mobile app (ADR 0011) |
 | **Payload Renderers** | Auto-detects Text, Markdown, Image, Audio, Hex | **Delivered (WP2)**: In-browser Markdown, Image viewer, Audio player, Hex viewer | Complete parity with mobile app |
 | **Chat Service** | Conversational bubble thread grouped by peer | **Delivered (WP3)**: Conversational thread UI, chat bubbles, unread tracking, persistent DB | Complete parity with mobile app (ADR 0012) |
@@ -27,8 +27,8 @@ By combining `dtn-hdy-ham`'s high-performance in-process Rust BPA (`hardy`), its
 | **Voice Notes & Audio Recording** | Native Opus audio recorder | **Delivered (WP7)**: In-browser Web Audio mic recorder + Ogg/Opus auto-remux | Complete parity with mobile app |
 | **Real-Time Push / Updates** | Reactive Room DB Kotlin Flows | **Delivered (WP4 / ADR 0018)**: Server-Sent Events (SSE) `/api/v1/events` for bundles, chat, files, CLA states & logs | Complete parity with mobile app |
 | **System Event Logs** | Dedicated `SystemLogScreen` | **Delivered (WP4 / ADR 0018)**: 500-entry ring buffer, `/logs` view with level filters, search, auto-scroll & export | Complete parity with mobile app |
-| **SenML Telemetry** | `SENML_LAST` cards & `SENML_GRAPH` time series | **Delivered (WP5 / ADR 0021)**: RFC 8428 CBOR/JSON parser, `senml.db` storage, Open MCT API, live stream, responsive cards | Complete parity with mobile app |
-| **Service Registry** | Dynamic registration of local EIDs & Viewer Types | **Delivered (Read-only)**: `/api/v1/services` active service discovery & SSE push | WP6: Add interactive in-browser registration |
+| **SenML Telemetry** | `SENML_LAST` cards & `SENML_GRAPH` time series | **Delivered (WP5 / ADR 0021)**: RFC 8428 CBOR/JSON parser, `senml.db` storage, Open MCT API, live stream, responsive `SENML_LAST` cards | `SENML_GRAPH` in-browser time-series charts remain open |
+| **Service Registry** | Dynamic registration of local EIDs & Viewer Types | **Delivered (Read-only)**: `/api/v1/services` active service discovery & SSE push | Phase 6: Add interactive in-browser registration (Open) |
 | **Static Routing** | Rule editor in settings | **Delivered (Phase 3ter / ADR 0014)**: Dynamic Route Manager `/api/v1/routes`, immediate RIB push & hot-reload | Complete parity with mobile app |
 | **BPSec Security** | BIB key management & verification policy | **Delivered (Phase 6 & 6bis / ADR 0020)**: Key vault (`keystore.toml`), HMAC-SHA256 policy, deterministic specificity, real crypto verification, atomic 0600 storage | Complete parity with mobile app |
 | **Mobile & Field Ergonomics** | Native Android APK | **Delivered (WP7)**: Progressive Web App (PWA) offline shell, in-browser voice recorder + Ogg remux, mobile bottom navbar ($\ge 48\text{px}$) | Complete parity with mobile app |
@@ -338,7 +338,7 @@ flowchart TD
 > **Goal**: Enable interactive, in-browser administration of custom node services and BPSec authentication policies without manual YAML editing.
 
 #### Deliverables:
-1. **Local Service Registry (`/api/v1/services`)**:
+1. [ ] **Local Service Registry (`/api/v1/services`)**:
    * Define additional service EIDs (e.g. `dtn://<callsign>/files`, `dtn://beacon/`, `dtn://<callsign>/telemetry`).
    * Assign visual viewer modes (`CHAT`, `BUNDLE_LIST`, `SENML_LAST`).
    * Enable/disable multicast/broadcast promiscuous listening.
@@ -460,7 +460,7 @@ flowchart TD
 * On a simplex radio channel (shared single frequency in half-duplex alternat), transmitting locally blinds/desensitizes the receiver. Simultaneous transmissions of data segments, Checkpoints (CP), Report Segments (RS), and Report Acks (RA) will collide without medium access control (MAC).
 
 #### Deliverables:
-1. **TDMA Time-Slotting Coordinator for Simplex CLAs**:
+1. [ ] **TDMA Time-Slotting Coordinator for Simplex CLAs**:
    * Synchronized time-division multiple access using system clock (NTP / GPS time).
    * Even/odd second or configurable slot allocation (e.g., Station A transmits in slot $0 \le t < T$, Station B in slot $T \le t < 2T$).
    * CLA outbound buffer holdoff: queue outgoing LTP frames in memory and transmit them in bursts exclusively during the station's assigned TX slot.
@@ -468,7 +468,8 @@ flowchart TD
    * Turn-based MAC for non-time-synchronized simplex links: sender transmits up to a Checkpoint, then explicitly releases PTT and enters listening state (`HalfDuplexPacer`).
    * Configurable turnaround delay margin (*PTT keyup/tail guard time*) before receiver replies with Report Segments (`WaitForReport`, `FixedDwell`).
 3. **KISS TNC CSMA Parameters Management**:
-   * Expose KISS parameters (`TXDELAY`, `PERSIST`, `SLOTTIME`, `TXTAIL`) in CLA YAML configuration to fine-tune Direwolf / hardware TNC p-persistent CSMA.
+   * [x] Exposed `tx_delay`, `persistence`, `slot_time`, `tx_tail` in `dtnpm-cla-hqfbp-kiss` configuration and driver.
+   * [ ] Expose the same KISS CSMA parameters (`TXDELAY`, `PERSIST`, `SLOTTIME`, `TXTAIL`) in `dtnpm-cla-ltp-kiss` and the WebUI CLA configuration form.
 4. [x] **Unidirectional Simplex Profile (LTP Green Data / HQFBP) (Delivered)**:
    * Optimized configuration profiles for strictly unidirectional simplex channels using LTP Lane 1 (Green Data in `hardy-ltp`) and dedicated `hardy-hqfbp-cla` broadcast adapter, guaranteeing zero return transmissions and zero collisions.
 
@@ -512,6 +513,8 @@ flowchart TD
   * Automated `fuzz-smoke-tests` job in GitHub Actions CI.
 * [x] **Mutation Testing & Test Robustness (`cargo-mutants`)**:
   * Executed `cargo-mutants` on `cla-commons` with 100% mutant neutralization (24 killed, 3 timeouts, 0 missed).
+* [x] **Documentation Link Verification (`scripts/check-doc-links.py`)**:
+  * Integrated into `check-security.sh` and pre-commit hooks across all repositories.
 
 ##### Priority 3: Advanced Semantic Analysis (SAST) & Memory Security
 * [ ] **Deep Static Analysis (GitHub CodeQL / Semgrep)**:
@@ -536,11 +539,28 @@ flowchart TD
 #### Deliverables & Planned Evolutions:
 1. **Sustaining and Enriching the Cron Scheduler**:
    * [x] Support for recurring contact schedules on TCPCLv4 and Mercury CLAs (`coordinator/mod.rs`).
-   * [ ] Temporal visualization of upcoming contact windows in the Web UI (Station > Radio sub-tab).
-   * [ ] Manual "Force Contact Now" trigger from the administration interface.
-2. **Gateway and Interoperability with `hardy-tvr`**:
-   * Evaluate importing standard TVR contact plans (JSON format / opportunity tables) for amateur ground/satellite gateways (OSCAR / AMSAT amateur radio satellite passes).
-   * Enable `dtn-hdy-ham` to act as a hybrid contact agent: executing local cyclic rules (cron) while optionally ingesting a satellite contact plan from `hardy-tvr`.
+   * [ ] Temporal visualization of upcoming contact windows in the Web UI (Station > Radio sub-tab; a 3-window cron preview exists on `POST /api/v1/clas/validate`, full multi-CLA timeline view remains open).
+   * [x] Manual "Force Contact Now" trigger from the administration interface (delivered in ADR-0024 via `open-window` / `ClaLiveCockpit`).
+2. [ ] **Gateway and Interoperability with `hardy-tvr`**:
+   * `dtnpm-core::atlas` schedule models are aligned with `hardy-tvr`; ingesting standard TVR contact plans (JSON format / opportunity tables) for amateur ground/satellite gateways (OSCAR / AMSAT passes) remains open.
+   * Enable `dtnpm` to act as a hybrid contact agent: executing local cyclic rules (cron) while optionally ingesting a satellite contact plan from `hardy-tvr`.
+
+---
+
+### Phase 11: Enterprise Security, Rego Routing, Live CLA Cockpit & Atlas Neighbor Directory (Completed in v0.3.0-rc.1 – v0.3.0-rc.3)
+> **Goal**: Harden `dtnpm` for production & EU CRA compliance, introduce programmable neighbor-driven OPA/Rego routing, unified CLA runtime supervision, and composite RF neighbor visibility.
+
+#### Deliverables:
+1. [x] **IAM, Access Control & EU CRA Hardening (ADR-0022)**:
+   * Local Argon2id operator accounts (`dtnpm user`), Bearer API tokens (`dtnpm token`), PBAC/RBAC enforcement, gRPC registration gate, UDS/reverse-proxy SSO, and hardened `dtnpm.service`.
+2. [x] **OPA/Rego Dynamic Routing & Filtering (`dtnpm-mod-rego-routing`), `ansrvr` & TREB Traceback**:
+   * Customizable `ingress.rego`, `egress.rego`, and `routing.rego` (`RegoRib`, `ObservedCla`), route-free APRS & Spray-and-Wait forwarding, built-in `AnsrvrService`, and TREB traceback replies (`dtnping`, `echo`, `dtntrigger`).
+3. [x] **Multi-Instance `file-cla` & Pre-Flight Validator (ADR-0023)**:
+   * `hardy-file-cla` multi-instance support with APRS aliases, strict spool boundaries (`0700`), `dtnpm check-config` dry-run validator, and startup sweep.
+4. [x] **CLA Runtime Supervisor, Live Cockpit, CAT `rigctld`, KISS `SetHardware` & CSCL v02 (ADR-0024)**:
+   * 10-state `ClaOperationalState` supervisor, `HamClaEngineFactory` hot-reload, 1 Hz `cla_telemetry` SSE stream, Stale Data Guard & TX TOT, CAT `rigctld` telemetry/PTT control, generic KISS `SetHardware (0x06)` codec, and `draft-f4jxq-dtn-cscl-02` framing with deferred disconnect drain.
+5. [x] **Atlas Composite Neighbor Directory, Mercury `MONITOR ON` & `dtnatlas` CLI (ADR-0025)**:
+   * Persistent `HeardStore` & `AtlasDirectory`, `DtnpmAtlasService` (`dtn://<node>/atlas`) with Text/CBOR codecs and BPSec/rate-limit enforcement, `dtnatlas` CLI, `/api/v1/atlas` WebUI (`AtlasView`), Mercury `MONITOR ON` passive RF parsing, and `input.heard` injection into Rego.
 
 ---
 

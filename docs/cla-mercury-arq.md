@@ -103,7 +103,7 @@ clas:
       - callsign: "VA3NB"
         schedule:
           type: "recurring"
-          cron: "0 */30 * * * *"
+          cron: "*/30 * * * *"
           duration: "5m"
 
       # Passive/inbound peer (no outbound schedule; accepts incoming calls)
@@ -139,7 +139,7 @@ callsign = "VA3NB"
 
 [clas.peers.schedule]
 type = "recurring"
-cron = "0 */30 * * * *"
+cron = "*/30 * * * *"
 duration = "5m"
 
 [[routes]]

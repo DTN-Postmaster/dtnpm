@@ -103,6 +103,7 @@ impl ClaRuntimeHandle for TcpclRuntimeHandle {
     }
 
     async fn shutdown_and_unregister(&self) {
+        self.cla_manager.unregister_tcp_cla(&self.cla).await;
         self.cla.unregister().await;
     }
 }
@@ -360,6 +361,10 @@ impl ClaRuntimeHandle for MercuryRuntimeHandle {
     }
 
     async fn shutdown_and_unregister(&self) {
+        let endpoint: Arc<dyn dtnpm_core::coordinator::ContactExecutionEndpoint> = self.cla.clone();
+        self.cla_manager
+            .unregister_contact_endpoint(&endpoint)
+            .await;
         self.cla.unregister().await;
     }
 }
@@ -1068,9 +1073,13 @@ impl ClaEngineFactory for HamClaEngineFactory {
             observer,
         );
 
-        bpa.register_cla(cfg.name.clone(), reg_cla.clone(), None, init)
+        if let Err(e) = bpa
+            .register_cla(cfg.name.clone(), reg_cla.clone(), None, init)
             .await
-            .map_err(|e| anyhow::anyhow!("Failed to register CLA '{}' on BPA: {e}", cfg.name))?;
+        {
+            handle.shutdown_and_unregister().await;
+            anyhow::bail!("Failed to register CLA '{}' on BPA: {e}", cfg.name);
+        }
 
         for (tcp_cla, peer_addr) in pending_tcp_connects {
             let mgr = self.cla_manager.clone();

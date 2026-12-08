@@ -158,7 +158,7 @@ clas:
       - callsign: "STATB"
         schedule:
           type: recurring
-          cron: "0 */15 * * * *"
+          cron: "*/15 * * * *"
           duration: "3m"
 "#;
 
