@@ -67,6 +67,10 @@ struct HardyConfig {
     #[serde(default)]
     node_ids: Vec<String>,
     #[serde(default)]
+    node_id: Option<String>,
+    #[serde(default)]
+    callsign: Option<String>,
+    #[serde(default)]
     storage: StorageConfig,
 }
 
@@ -74,8 +78,31 @@ impl Default for HardyConfig {
     fn default() -> Self {
         Self {
             node_ids: vec!["ipn:1.0".to_string(), "dtn://localhost/".to_string()],
+            node_id: None,
+            callsign: None,
             storage: StorageConfig::default(),
         }
+    }
+}
+
+impl HardyConfig {
+    fn effective_node_id(&self) -> Option<String> {
+        if let Some(ref id) = self.node_id {
+            let trimmed = id.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+        if let Some(first) = self.node_ids.first() {
+            return Some(first.clone());
+        }
+        if let Some(ref cs) = self.callsign {
+            let trimmed = cs.trim();
+            if !trimmed.is_empty() {
+                return Some(format!("dtn://{}/", trimmed.to_ascii_lowercase()));
+            }
+        }
+        None
     }
 }
 
@@ -83,10 +110,57 @@ impl Default for HardyConfig {
 #[serde(rename_all = "kebab-case")]
 struct StorageConfig {
     #[serde(default)]
-    metadata: MetadataConfig,
+    metadata: Option<MetadataConfig>,
+    #[serde(flatten)]
+    ham: dtnpm_core::config::StorageConfig,
 }
 
-#[derive(Debug, serde::Deserialize)]
+fn sqlite_from_path(path: PathBuf) -> MetadataConfig {
+    let db_dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map_or_else(|| PathBuf::from("."), PathBuf::from);
+    let db_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("bundles.db")
+        .to_string();
+    MetadataConfig::Sqlite { db_dir, db_name }
+}
+
+impl StorageConfig {
+    fn effective_metadata(&self) -> MetadataConfig {
+        if let Some(ref m) = self.metadata {
+            return match m {
+                MetadataConfig::Sqlite { db_dir, db_name } => MetadataConfig::Sqlite {
+                    db_dir: dtnpm_core::config::expand_tilde(db_dir),
+                    db_name: db_name.clone(),
+                },
+                other => other.clone(),
+            };
+        }
+        if self.ham.in_memory {
+            return MetadataConfig::Memory;
+        }
+        if self.ham.data_dir.is_some() || self.ham.sqlite_path.is_some() {
+            let mut ham = self.ham.clone();
+            if let Some(ref mut d) = ham.data_dir {
+                *d = dtnpm_core::config::expand_tilde(d);
+            }
+            if let Some(ref mut p) = ham.sqlite_path {
+                *p = dtnpm_core::config::expand_tilde(p);
+            }
+            return sqlite_from_path(ham.effective_db_path());
+        }
+        let default_db = dtnpm_core::config::StorageConfig::default().effective_db_path();
+        if default_db.exists() {
+            return sqlite_from_path(default_db);
+        }
+        MetadataConfig::default()
+    }
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 enum MetadataConfig {
     #[serde(rename = "memory")]
@@ -135,6 +209,10 @@ fn resolve_config(explicit_path: Option<PathBuf>) -> HardyConfig {
         (path, true)
     } else if let Ok(env_val) = std::env::var("HARDY_BPA_SERVER_CONFIG_FILE") {
         (PathBuf::from(env_val), true)
+    } else if let Ok(env_val) = std::env::var("DTNPM_CONFIG") {
+        (PathBuf::from(env_val), true)
+    } else if let Some(dtnpm_cfg) = dtnpm_core::config::HamConfig::find_config(None) {
+        (dtnpm_cfg, false)
     } else {
         #[cfg(unix)]
         let path = PathBuf::from("/etc/hardy/bpa");
@@ -480,7 +558,7 @@ async fn load_bundles_info(
     addr_filter: Option<&str>,
     limit: Option<usize>,
 ) -> Vec<BundleInfo> {
-    match &config.storage.metadata {
+    match config.storage.effective_metadata() {
         MetadataConfig::Memory => {
             eprintln!("BPA is configured with in-memory storage. No offline database to query.");
             Vec::new()
@@ -504,7 +582,7 @@ async fn load_bundles_info(
             }
         }
         MetadataConfig::Postgres { database_url } => {
-            match query_postgres(database_url, addr_filter, limit).await {
+            match query_postgres(&database_url, addr_filter, limit).await {
                 Ok(list) => list,
                 Err(e) => {
                     eprintln!("Error querying PostgreSQL database: {e}");
@@ -516,7 +594,7 @@ async fn load_bundles_info(
 }
 
 async fn load_daemon_counts(config: &HardyConfig) -> DaemonCounts {
-    match &config.storage.metadata {
+    match config.storage.effective_metadata() {
         MetadataConfig::Memory => {
             eprintln!("BPA is configured with in-memory storage. No offline database to query.");
             DaemonCounts::default()
@@ -540,7 +618,7 @@ async fn load_daemon_counts(config: &HardyConfig) -> DaemonCounts {
             }
         }
         MetadataConfig::Postgres { database_url } => {
-            match query_postgres_counts(database_url).await {
+            match query_postgres_counts(&database_url).await {
                 Ok(c) => c,
                 Err(e) => {
                     eprintln!("Error querying PostgreSQL database: {e}");
@@ -559,7 +637,7 @@ async fn main() -> anyhow::Result<()> {
     match &args.cmd {
         Commands::Nodeid => {
             println!("Local node ID:");
-            if let Some(first_id) = config.node_ids.first() {
+            if let Some(first_id) = config.effective_node_id() {
                 println!("{}", first_id);
             } else {
                 println!("dtn:none");
@@ -661,7 +739,7 @@ storage:
     db-name: test.db
 "#;
         let config = test_load_config(yaml, "test_sqlite_config.yaml");
-        match config.storage.metadata {
+        match config.storage.effective_metadata() {
             MetadataConfig::Sqlite { db_dir, db_name } => {
                 assert_eq!(db_dir, std::path::PathBuf::from("/tmp/my-db-dir"));
                 assert_eq!(db_name, "test.db");
@@ -679,7 +757,7 @@ storage:
     database-url: "postgres://localhost/db"
 "#;
         let config = test_load_config(yaml, "test_postgres_config.yaml");
-        match config.storage.metadata {
+        match config.storage.effective_metadata() {
             MetadataConfig::Postgres { database_url } => {
                 assert_eq!(database_url, "postgres://localhost/db");
             }
@@ -696,9 +774,93 @@ storage:
 "#;
         let config = test_load_config(yaml, "test_memory_config.yaml");
         assert!(
-            matches!(config.storage.metadata, MetadataConfig::Memory),
+            matches!(config.storage.effective_metadata(), MetadataConfig::Memory),
             "Expected Memory metadata config"
         );
+    }
+
+    #[test]
+    fn test_dtnpm_data_dir_config_deserialization() {
+        let yaml = r#"
+node-id: "dtn://f4jxq/"
+storage:
+  data-dir: "/var/lib/dtnpm"
+"#;
+        let config = test_load_config(yaml, "test_dtnpm_data_dir_config.yaml");
+        assert_eq!(config.effective_node_id().as_deref(), Some("dtn://f4jxq/"));
+        match config.storage.effective_metadata() {
+            MetadataConfig::Sqlite { db_dir, db_name } => {
+                assert_eq!(db_dir, std::path::PathBuf::from("/var/lib/dtnpm"));
+                assert_eq!(db_name, "bundles.db");
+            }
+            _ => panic!("Expected Sqlite metadata config for dtnpm data-dir"),
+        }
+    }
+
+    #[test]
+    fn test_dtnpm_in_memory_and_sqlite_path_config() {
+        let yaml_mem = r#"
+callsign: "F4JXQ"
+storage:
+  in-memory: true
+"#;
+        let cfg_mem = test_load_config(yaml_mem, "test_dtnpm_mem_config.yaml");
+        assert_eq!(cfg_mem.effective_node_id().as_deref(), Some("dtn://f4jxq/"));
+        assert!(matches!(
+            cfg_mem.storage.effective_metadata(),
+            MetadataConfig::Memory
+        ));
+
+        let yaml_sqlite = r#"
+storage:
+  sqlite-path: "/tmp/custom.db"
+"#;
+        let cfg_sqlite = test_load_config(yaml_sqlite, "test_dtnpm_sqlite_path_config.yaml");
+        match cfg_sqlite.storage.effective_metadata() {
+            MetadataConfig::Sqlite { db_dir, db_name } => {
+                assert_eq!(db_dir, std::path::PathBuf::from("/tmp"));
+                assert_eq!(db_name, "custom.db");
+            }
+            _ => panic!("Expected Sqlite metadata config for dtnpm sqlite-path"),
+        }
+    }
+
+    #[test]
+    fn test_dtnpm_config_parity_with_ham_config() {
+        let cases = [
+            (
+                "parity_data_dir.yaml",
+                "node-id: \"dtn://f4jxq/\"\nstorage:\n  data-dir: \"/var/lib/dtnpm\"\n",
+            ),
+            (
+                "parity_callsign_sqlite.yaml",
+                "callsign: \"F4JXQ\"\nstorage:\n  sqlite-path: \"/tmp/f4jxq-bundles.db\"\n",
+            ),
+        ];
+
+        for (filename, content) in cases {
+            let path = std::env::temp_dir().join(filename);
+            std::fs::write(&path, content).unwrap();
+            let ham_cfg = dtnpm_core::config::HamConfig::load(Some(&path)).unwrap();
+            let query_cfg = resolve_config(Some(path.clone()));
+            let _ = std::fs::remove_file(&path);
+
+            assert_eq!(
+                query_cfg.effective_node_id().as_deref(),
+                Some(ham_cfg.node_id.as_str()),
+                "node_id mismatch for {filename}"
+            );
+            match query_cfg.storage.effective_metadata() {
+                MetadataConfig::Sqlite { db_dir, db_name } => {
+                    assert_eq!(
+                        db_dir.join(db_name),
+                        ham_cfg.storage.effective_db_path(),
+                        "db_path mismatch for {filename}"
+                    );
+                }
+                other => panic!("Expected Sqlite for {filename}, got {other:?}"),
+            }
+        }
     }
 
     #[test]
