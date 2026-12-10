@@ -10,10 +10,10 @@ use dtnpm_core::cat_rigctld::{CatTelemetrySnapshot, RigctldClient};
 use dtnpm_core::cla_manager::{ClaManager, ManagedClaEntry};
 use dtnpm_core::cla_observer::{ObservedCla, PeerObserver};
 use dtnpm_core::cla_supervisor::{
-    ClaBuiltRuntime, ClaEngineFactory, ClaOperationalState, ClaRuntimeHandle, InFlightTransferDto,
-    ModemProcessSupervisor, TncTelemetryDto, now_epoch_ms,
+    ClaBuiltRuntime, ClaEngineFactory, ClaOperationalState, ClaRuntimeHandle, ConfigTrustSource,
+    InFlightTransferDto, ModemProcessSupervisor, TncTelemetryDto, now_epoch_ms,
 };
-use dtnpm_core::config::cla::{ClaConfig, ClaType, ScheduleConfig};
+use dtnpm_core::config::cla::{ClaConfig, ClaType, ScheduleConfig, cla_control_probe_addr};
 use dtnpm_core::coordinator::{ContactCoordinator, ContactSchedule, ContactTarget};
 #[cfg(any(feature = "cla-ltp", feature = "cla-hqfbp"))]
 use dtnpm_core::kiss_hw::KissHardwareRequest;
@@ -24,6 +24,32 @@ use hardy_bpv7::bundle::Id;
 use hardy_bpv7::eid::NodeId;
 use tokio::sync::{OnceCell, watch};
 use tracing::{info, warn};
+
+/// Wraps a [`ContactExecutionEndpoint`] to ensure any configured external modem and `rigctld`
+/// processes are running (skipping launch if already reachable) before opening a scheduled contact.
+pub struct AuxProcessEndpointWrapper {
+    pub inner: Arc<dyn dtnpm_core::coordinator::ContactExecutionEndpoint>,
+    pub cla_manager: ClaManager,
+    pub cla_name: String,
+}
+
+#[async_trait]
+impl dtnpm_core::coordinator::ContactExecutionEndpoint for AuxProcessEndpointWrapper {
+    async fn start_contact(&self, callsign: &str, node_id: Option<&NodeId>) -> Result<(), String> {
+        self.cla_manager
+            .ensure_aux_processes_running(&self.cla_name)
+            .await;
+        self.inner.start_contact(callsign, node_id).await
+    }
+
+    async fn end_contact(&self, callsign: &str) -> Result<(), String> {
+        self.inner.end_contact(callsign).await
+    }
+
+    async fn is_active(&self) -> bool {
+        self.inner.is_active().await
+    }
+}
 
 /// Runtime handle for `Tcpclv4`.
 pub struct TcpclRuntimeHandle {
@@ -56,30 +82,22 @@ impl ClaRuntimeHandle for TcpclRuntimeHandle {
             let mgr = self.cla_manager.clone();
             let cla_name = self.cla_name.clone();
             tokio::spawn(async move {
-                let _ = mgr
-                    .set_peer_status(
-                        addr,
-                        dtnpm_core::cla_manager::PeerConnectionStatus::Connecting,
-                    )
-                    .await;
-                match cla.connect(&addr).await {
-                    Ok(_) => {
-                        let _ = mgr
-                            .set_peer_status(
-                                addr,
-                                dtnpm_core::cla_manager::PeerConnectionStatus::Connected,
-                            )
-                            .await;
+                match mgr.connect_tcp_peer(&cla, addr).await {
+                    Ok(true) => {
                         mgr.push_console(&cla_name, "TNC", format!("TCPCLv4 connected to {addr}"))
                             .await;
                     }
+                    Ok(false) => {
+                        mgr.push_console(
+                            &cla_name,
+                            "TNC",
+                            format!(
+                                "TCPCLv4 session to {addr} already active; skipping duplicate dial"
+                            ),
+                        )
+                        .await;
+                    }
                     Err(e) => {
-                        let _ = mgr
-                            .set_peer_status(
-                                addr,
-                                dtnpm_core::cla_manager::PeerConnectionStatus::Disconnected,
-                            )
-                            .await;
                         mgr.push_console(
                             &cla_name,
                             "TNC",
@@ -645,6 +663,7 @@ fn spawn_cat_poller(
     global_cancel: CancellationToken,
     mut per_cla_cancel: watch::Receiver<bool>,
     cla_manager: ClaManager,
+    cat_supervisor: Option<Arc<ModemProcessSupervisor>>,
 ) -> watch::Receiver<CatTelemetrySnapshot> {
     let (tx, rx) = watch::channel(CatTelemetrySnapshot {
         configured: true,
@@ -654,6 +673,7 @@ fn spawn_cat_poller(
         let base_interval = poll_interval.max(Duration::from_millis(250));
         let mut client = RigctldClient::new(addr);
         let mut last_online = None;
+        let mut last_launch_err: Option<String> = None;
         let mut backoff = Duration::from_secs(2);
         let max_backoff = Duration::from_secs(10);
         let mut next_delay = Duration::ZERO;
@@ -666,8 +686,36 @@ fn spawn_cat_poller(
                     }
                 }
                 _ = tokio::time::sleep(next_delay) => {
-                    let snap = client.poll(now_epoch_ms()).await;
+                    let mut snap = client.poll(now_epoch_ms()).await;
+                    if !snap.online
+                        && let Some(ref sup) = cat_supervisor
+                    {
+                        match sup.ensure_running().await {
+                            Ok(Some(_)) => {
+                                last_launch_err = None;
+                                // Give newly launched rigctld a moment to bind its TCP socket, then re-poll once.
+                                tokio::time::sleep(Duration::from_millis(300)).await;
+                                snap = client.poll(now_epoch_ms()).await;
+                            }
+                            Ok(None) => {
+                                last_launch_err = None;
+                            }
+                            Err(e) => {
+                                if last_launch_err.as_deref() != Some(e.as_str()) {
+                                    last_launch_err = Some(e.clone());
+                                    cla_manager
+                                        .push_console(
+                                            &cla_name,
+                                            "CAT",
+                                            format!("rigctld auto-launch failed: {e}"),
+                                        )
+                                        .await;
+                                }
+                            }
+                        }
+                    }
                     if snap.online {
+                        last_launch_err = None;
                         backoff = Duration::from_secs(2);
                         next_delay = base_interval;
                     } else {
@@ -692,6 +740,112 @@ fn spawn_cat_poller(
     rx
 }
 
+struct AuxInitResult {
+    modem_supervisor: Option<Arc<ModemProcessSupervisor>>,
+    cat_supervisor: Option<Arc<ModemProcessSupervisor>>,
+    cat_rx: Option<watch::Receiver<CatTelemetrySnapshot>>,
+    initial_error: Option<String>,
+}
+
+async fn init_cla_aux_supervisors(
+    cfg: &ClaConfig,
+    console: Arc<dtnpm_core::cla_supervisor::ClaConsoleBuffer>,
+    global_cancel: CancellationToken,
+    cancel_rx: watch::Receiver<bool>,
+    cla_manager: &ClaManager,
+    register_local_trusted: bool,
+) -> AuxInitResult {
+    let policy = cla_manager.process_policy().await;
+    let mut initial_error = None;
+
+    let modem_supervisor = if let Some(ref modem_cfg) = cfg.modem_process
+        && modem_cfg.enabled
+    {
+        let source = if register_local_trusted {
+            cla_manager.register_local_trusted_process(modem_cfg).await;
+            ConfigTrustSource::LocalFile
+        } else if cla_manager.is_local_trusted_process(modem_cfg).await {
+            ConfigTrustSource::LocalFile
+        } else {
+            ConfigTrustSource::WebApi
+        };
+        let sup = Arc::new(ModemProcessSupervisor::with_options(
+            cfg.name.clone(),
+            modem_cfg.clone(),
+            console.clone(),
+            policy,
+            source,
+            cla_control_probe_addr(cfg),
+            "MODEM",
+        ));
+        if let Err(e) = sup.ensure_running().await {
+            warn!(cla = %cfg.name, "Failed to start managed modem process: {e}");
+            initial_error = Some(e);
+        }
+        Some(sup)
+    } else {
+        None
+    };
+
+    let (cat_supervisor, cat_rx) = if let Some(ref cat_cfg) = cfg.cat_control
+        && cat_cfg.enabled
+    {
+        let cat_sup = if let Some(ref proc_cfg) = cat_cfg.process
+            && proc_cfg.enabled
+        {
+            let source = if register_local_trusted {
+                cla_manager.register_local_trusted_process(proc_cfg).await;
+                ConfigTrustSource::LocalFile
+            } else if cla_manager.is_local_trusted_process(proc_cfg).await {
+                ConfigTrustSource::LocalFile
+            } else {
+                ConfigTrustSource::WebApi
+            };
+            let sup = cla_manager
+                .acquire_cat_supervisor(
+                    &cfg.name,
+                    cat_cfg.rigctld_addr,
+                    proc_cfg.clone(),
+                    console.clone(),
+                    source,
+                )
+                .await;
+            if let Err(e) = sup.ensure_running().await {
+                warn!(cla = %cfg.name, "Failed to start managed rigctld process: {e}");
+                console
+                    .push(&cfg.name, "CAT", format!("rigctld auto-launch failed: {e}"))
+                    .await;
+                if initial_error.is_none() {
+                    initial_error = Some(e);
+                }
+            }
+            Some(sup)
+        } else {
+            None
+        };
+
+        let rx = spawn_cat_poller(
+            cfg.name.clone(),
+            cat_cfg.rigctld_addr,
+            cat_cfg.poll_interval,
+            global_cancel,
+            cancel_rx,
+            cla_manager.clone(),
+            cat_sup.clone(),
+        );
+        (cat_sup, Some(rx))
+    } else {
+        (None, None)
+    };
+
+    AuxInitResult {
+        modem_supervisor,
+        cat_supervisor,
+        cat_rx,
+        initial_error,
+    }
+}
+
 /// Attaches managed modem process supervision and `rigctld` CAT polling tasks to a `ManagedClaEntry`.
 pub async fn attach_cla_aux_tasks(
     cfg: &ClaConfig,
@@ -704,44 +858,29 @@ pub async fn attach_cla_aux_tasks(
         return;
     }
 
-    if let Some(ref modem_cfg) = cfg.modem_process
-        && modem_cfg.enabled
-    {
-        let sup = Arc::new(ModemProcessSupervisor::new(
-            cfg.name.clone(),
-            modem_cfg.clone(),
-            entry.console.clone(),
-        ));
-        match sup.start().await {
-            Ok(_) => {
-                entry.state = if cfg.schedule.is_some() {
-                    ClaOperationalState::IdleScheduled
-                } else {
-                    ClaOperationalState::IdleManual
-                };
-            }
-            Err(e) => {
-                warn!(cla = %cfg.name, "Failed to start managed modem process: {e}");
-                entry.state = ClaOperationalState::Error;
-                entry.error_detail = Some(e);
-            }
-        }
-        entry.modem_supervisor = Some(sup);
-    }
+    let aux = init_cla_aux_supervisors(
+        cfg,
+        entry.console.clone(),
+        tasks.cancel_token().clone(),
+        cancel_rx,
+        cla_manager,
+        true,
+    )
+    .await;
 
-    if let Some(ref cat_cfg) = cfg.cat_control
-        && cat_cfg.enabled
-    {
-        let rx = spawn_cat_poller(
-            cfg.name.clone(),
-            cat_cfg.rigctld_addr,
-            cat_cfg.poll_interval,
-            tasks.cancel_token().clone(),
-            cancel_rx,
-            cla_manager.clone(),
-        );
-        entry.cat_rx = Some(rx);
+    if let Some(err) = aux.initial_error {
+        entry.state = ClaOperationalState::Error;
+        entry.error_detail = Some(err);
+    } else if aux.modem_supervisor.is_some() {
+        entry.state = if cfg.schedule.is_some() {
+            ClaOperationalState::IdleScheduled
+        } else {
+            ClaOperationalState::IdleManual
+        };
     }
+    entry.modem_supervisor = aux.modem_supervisor;
+    entry.cat_supervisor = aux.cat_supervisor;
+    entry.cat_rx = aux.cat_rx;
 }
 
 /// Spawns a `ContactCoordinator` whose cancellation token is linked to both global
@@ -908,12 +1047,16 @@ impl ClaEngineFactory for HamClaEngineFactory {
                                 if let Some(ref sched) = cfg.schedule
                                     && let Some(schedule) = parse_schedule_config(sched)
                                 {
-                                    let endpoint = Arc::new(
-                                        dtnpm_core::coordinator::endpoint::TcpclContactEndpoint::new(
-                                            self.cla_manager.clone(),
-                                            addr,
+                                    let endpoint = Arc::new(AuxProcessEndpointWrapper {
+                                        inner: Arc::new(
+                                            dtnpm_core::coordinator::endpoint::TcpclContactEndpoint::new(
+                                                self.cla_manager.clone(),
+                                                addr,
+                                            ),
                                         ),
-                                    );
+                                        cla_manager: self.cla_manager.clone(),
+                                        cla_name: cfg.name.clone(),
+                                    });
                                     let target = ContactTarget {
                                         callsign: addr.to_string(),
                                         node_id: None,
@@ -979,7 +1122,12 @@ impl ClaEngineFactory for HamClaEngineFactory {
                 }
                 let targets = build_mercury_targets(mercury_cfg);
                 if !targets.is_empty() {
-                    let coord = ContactCoordinator::new(cla.clone(), targets);
+                    let endpoint = Arc::new(AuxProcessEndpointWrapper {
+                        inner: cla.clone(),
+                        cla_manager: self.cla_manager.clone(),
+                        cla_name: cfg.name.clone(),
+                    });
+                    let coord = ContactCoordinator::new(endpoint, targets);
                     coordinator_cmd = Some(coord.control_handle());
                     coordinator_status = Some(coord.status_receiver());
                     spawn_linked_coordinator(coord, self.global_cancel.clone(), cancel_rx.clone());
@@ -989,7 +1137,7 @@ impl ClaEngineFactory for HamClaEngineFactory {
                     cla_manager: self.cla_manager.clone(),
                     cla_name: cfg.name.clone(),
                     default_peer: mercury_cfg.peers.first().map(|p| p.callsign.clone()),
-                    grace_period: mercury_cfg.grace_period.unwrap_or(Duration::from_secs(60)),
+                    grace_period: mercury_cfg.grace_period.unwrap_or(Duration::from_secs(30)),
                 });
                 spawn_mercury_telemetry_bridge(
                     cla.clone(),
@@ -1092,58 +1240,29 @@ impl ClaEngineFactory for HamClaEngineFactory {
                         let _ = res;
                     }
                     _ = async {
-                        let _ = mgr.set_peer_status(peer_addr, dtnpm_core::cla_manager::PeerConnectionStatus::Connecting).await;
-                        match tcp_cla.connect(&peer_addr).await {
-                            Ok(_) => {
-                                let _ = mgr.set_peer_status(peer_addr, dtnpm_core::cla_manager::PeerConnectionStatus::Connected).await;
-                            }
-                            Err(e) => {
-                                warn!("Hot-registered TCPCLv4 connect to {peer_addr} failed: {e}");
-                                let _ = mgr.set_peer_status(peer_addr, dtnpm_core::cla_manager::PeerConnectionStatus::Disconnected).await;
-                            }
+                        if let Err(e) = mgr.connect_tcp_peer(&tcp_cla, peer_addr).await {
+                            warn!("Hot-registered TCPCLv4 connect to {peer_addr} failed: {e}");
                         }
                     } => {}
                 }
             });
         }
 
-        let mut initial_error = None;
-        let modem_supervisor = if let Some(ref modem_cfg) = cfg.modem_process
-            && modem_cfg.enabled
-        {
-            let console = self
-                .cla_manager
-                .console_buffer(&cfg.name)
-                .await
-                .unwrap_or_else(|| Arc::new(dtnpm_core::cla_supervisor::ClaConsoleBuffer::new()));
-            let sup = Arc::new(ModemProcessSupervisor::new(
-                cfg.name.clone(),
-                modem_cfg.clone(),
-                console,
-            ));
-            if let Err(e) = sup.start().await {
-                warn!(cla = %cfg.name, "Failed to start managed modem process on hot-register: {e}");
-                initial_error = Some(e);
-            }
-            Some(sup)
-        } else {
-            None
-        };
+        let console = self
+            .cla_manager
+            .console_buffer(&cfg.name)
+            .await
+            .unwrap_or_else(|| Arc::new(dtnpm_core::cla_supervisor::ClaConsoleBuffer::new()));
 
-        let cat_rx = if let Some(ref cat_cfg) = cfg.cat_control
-            && cat_cfg.enabled
-        {
-            Some(spawn_cat_poller(
-                cfg.name.clone(),
-                cat_cfg.rigctld_addr,
-                cat_cfg.poll_interval,
-                self.global_cancel.clone(),
-                cancel_rx,
-                self.cla_manager.clone(),
-            ))
-        } else {
-            None
-        };
+        let aux = init_cla_aux_supervisors(
+            cfg,
+            console,
+            self.global_cancel.clone(),
+            cancel_rx,
+            &self.cla_manager,
+            false,
+        )
+        .await;
 
         info!("Hot-registered CLA '{}' with Hardy BPA", cfg.name);
         Ok(ClaBuiltRuntime {
@@ -1152,10 +1271,11 @@ impl ClaEngineFactory for HamClaEngineFactory {
             runtime_handle: handle,
             coordinator_cmd,
             coordinator_status,
-            modem_supervisor,
-            cat_rx,
+            modem_supervisor: aux.modem_supervisor,
+            cat_supervisor: aux.cat_supervisor,
+            cat_rx: aux.cat_rx,
             cancel_tx: Some(cancel_tx),
-            initial_error,
+            initial_error: aux.initial_error,
         })
     }
 }

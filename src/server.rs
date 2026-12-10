@@ -65,6 +65,9 @@ impl HamServer {
     pub async fn new(mut config: HamConfig) -> anyhow::Result<Self> {
         let tasks = TaskPool::new();
         let cla_manager = ClaManager::new();
+        cla_manager
+            .set_process_policy(config.process_policy.clone())
+            .await;
         let mut ephemeral_dir = None;
 
         // 1. Storage setup
@@ -87,11 +90,10 @@ impl HamServer {
             config.storage.data_dir = Some(data_dir.clone());
             config.storage.sqlite_path = Some(db_path);
 
-            let meta_store = Arc::new(SqliteStorage::new(
-                Some(data_dir),
-                Some("bundles.db".to_string()),
-                true,
-            ));
+            let meta_store = Arc::new(
+                SqliteStorage::new(Some(data_dir), Some("bundles.db".to_string()), true)
+                    .context("Failed to initialize SQLite metadata storage")?,
+            );
             let bundle_store = Arc::new(LocalDiskStorage::new(Some(bundle_dir), Some(false), true));
             ephemeral_dir = Some(temp);
             let app_store =
@@ -117,7 +119,10 @@ impl HamServer {
                 .and_then(|n| n.to_str())
                 .map(|s| s.to_string());
 
-            let meta_store = Arc::new(SqliteStorage::new(db_dir, db_name, true));
+            let meta_store = Arc::new(
+                SqliteStorage::new(db_dir, db_name, true)
+                    .context("Failed to initialize SQLite metadata storage")?,
+            );
             let bundle_store = Arc::new(LocalDiskStorage::new(Some(bundle_dir), Some(false), true));
             let app_store = InternalStorage::new_disk_with_quota(
                 &data_dir,
@@ -312,10 +317,16 @@ impl HamServer {
 
                                             if let Some(schedule) = schedule {
                                                 let endpoint = Arc::new(
-                                                    dtnpm_core::coordinator::endpoint::TcpclContactEndpoint::new(
-                                                        cla_manager.clone(),
-                                                        addr,
-                                                    ),
+                                                    crate::cla_runtime::AuxProcessEndpointWrapper {
+                                                        inner: Arc::new(
+                                                            dtnpm_core::coordinator::endpoint::TcpclContactEndpoint::new(
+                                                                cla_manager.clone(),
+                                                                addr,
+                                                            ),
+                                                        ),
+                                                        cla_manager: cla_manager.clone(),
+                                                        cla_name: cla_config.name.clone(),
+                                                    },
                                                 );
                                                 let target = ContactTarget {
                                                     callsign: addr.to_string(),
@@ -473,7 +484,12 @@ impl HamServer {
                     }
 
                     if !targets.is_empty() {
-                        let coord = ContactCoordinator::new(cla.clone(), targets);
+                        let endpoint = Arc::new(crate::cla_runtime::AuxProcessEndpointWrapper {
+                            inner: cla.clone(),
+                            cla_manager: cla_manager.clone(),
+                            cla_name: cla_config.name.clone(),
+                        });
+                        let coord = ContactCoordinator::new(endpoint, targets);
                         cla_coord_handles = Some((coord.control_handle(), coord.status_receiver()));
                         coordinators.push((coord, cancel_rx.clone()));
                     }
@@ -486,7 +502,7 @@ impl HamServer {
                             default_peer: mercury_cfg.peers.first().map(|p| p.callsign.clone()),
                             grace_period: mercury_cfg
                                 .grace_period
-                                .unwrap_or(std::time::Duration::from_secs(60)),
+                                .unwrap_or(std::time::Duration::from_secs(30)),
                         });
                     crate::cla_runtime::spawn_mercury_telemetry_bridge(
                         cla.clone(),
@@ -931,26 +947,21 @@ impl HamServer {
                     loop {
                         tokio::select! {
                             _ = cancel.cancelled() => break,
-                            res = cla.connect(&peer_addr) => {
+                            res = cla_manager.connect_tcp_peer(&cla, peer_addr) => {
                                 match res {
-                                    Ok(()) => {
+                                    Ok(true) => {
                                         info!("Successfully connected to TCPCL peer {}", peer_addr);
-                                        cla_manager
-                                            .set_peer_status(
-                                                peer_addr,
-                                                dtnpm_core::cla_manager::PeerConnectionStatus::Connected,
-                                            )
-                                            .await;
+                                        break;
+                                    }
+                                    Ok(false) => {
+                                        tracing::debug!(
+                                            "TCPCL peer {} already has an active session; skipping startup dial",
+                                            peer_addr
+                                        );
                                         break;
                                     }
                                     Err(e) => {
                                         attempts += 1;
-                                        cla_manager
-                                            .set_peer_status(
-                                                peer_addr,
-                                                dtnpm_core::cla_manager::PeerConnectionStatus::Disconnected,
-                                            )
-                                            .await;
                                         if attempts >= MAX_STARTUP_RETRIES {
                                             tracing::info!(
                                                 "TCPCL startup dialing to {} reached max attempts ({}); deferring to coordinator schedule.",

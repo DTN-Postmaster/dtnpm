@@ -147,7 +147,7 @@ axum = { version = "0.8", optional = true }
 bytes = "1.10"
 config = { version = "0.15", features = ["yaml", "toml", "json"] }
 directories = "5"
-rusqlite = { version = "0.41", features = ["array", "bundled", "time"] }
+rusqlite = { version = "0.43", features = ["array", "bundled", "time"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tempfile = "3"
@@ -170,6 +170,3 @@ hardy-ltp = { path = "../dtnpm-cla-ltp-kiss/ltp" }
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
-
-[patch.crates-io]
-sqlx-sqlite = { path = "../../hardy/patches/sqlx-sqlite" }
