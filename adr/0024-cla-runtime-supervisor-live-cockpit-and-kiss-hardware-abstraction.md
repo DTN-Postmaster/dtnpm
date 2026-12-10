@@ -17,8 +17,10 @@ Amateur radio DTN nodes (`dtnpm`) simultaneously manage heterogeneous Convergenc
    - `ObservedCla` wraps `Receiver<Segment>` with `MeteredSegmentReceiver` to track real-time `in_flight` bundle transfer percentage.
 2. **Generic KISS `SetHardware (0x06)` Codec (`dtnpm-core/src/kiss_hw.rs`)**:
    - Implemented `KissHardwareProfile` (`auto`, `esp-pdu-tnc`, `direwolf`, `kenwood`, `ascii`, `raw`, `none`) with full binary encoding/decoding for `esp-pdu-tnc` (`0x01..0x09`, `0x85` 18-byte `Status`, `0x88` 6-byte `PeerMac`, `EspPhyRate` `0x00..0x21`) and safe fallback for ASCII/raw KISS TNCs.
-3. **Pure-Rust CAT `rigctld` & mDNS Discovery (`cat_rigctld.rs`, `mdns_discover.rs`)**:
+3. **Pure-Rust CAT `rigctld`, Availability Probing & `process-policy` (`cat_rigctld.rs`, `cla_supervisor.rs`, `mdns_discover.rs`)**:
    - Implemented without external C libraries or additional crates to preserve `--offline` builds and EU CRA supply-chain hygiene.
+   - `ModemProcessSupervisor` probes the CLA control/KISS-TCP or `rigctld-addr` socket before spawning (skipping launch if already reachable externally and recovering on demand before contact windows or during CAT polling), with shared `rigctld` supervision deduplicated per `rigctld-addr`.
+   - Enforced a host-only `process-policy` trust boundary (`allowed-dirs`, `allowed-binaries`, `allow-custom-binaries-from-config` in local `HamConfig`) alongside strict execution invariants (no shell, symlink canonicalization, non-world-writable checks, no `/tmp`).
 4. **REST API + 1 Hz SSE Telemetry (`dtnpm-web-core`)**:
    - Extended `/api/v1/clas/*` with CRUD, dry-run validation (`POST /validate` with 3-window cron preview), mDNS/TCP/CAT probes, and session control (`open-window`, `abort`, `resume`, `restart-modem`, `hardware`, `raw-command`), enforcing soft session locking (`409 SESSION_ACTIVE_LOCK`) on active sessions while allowing live APRS alias and peer edits.
    - Extended `GET /api/v1/events?cla_telemetry=true` with 1 Hz timestamped `cla_telemetry` ticks driving the frontend Stale Data Guard.

@@ -58,9 +58,9 @@ Add a `mercury-arq` entry under `clas` in your `dtnpm` configuration file (defau
 | `control-addr` | SocketAddr | `127.0.0.1:8300` | Mercury TNC TCP control socket address. |
 | `data-addr` | SocketAddr | `127.0.0.1:8301` | Mercury TNC TCP ARQ data socket address. |
 | `bandwidth` | Integer | `2300` | ARQ bandwidth in Hz (e.g. `500`, `2300`, `2750`). |
-| `connect-timeout` | Duration | `"30s"` | Timeout for `CONNECT` handshake before resetting to `Disconnected`. |
+| `connect-timeout` | Duration | `"3min"` | Timeout for `CONNECT` handshake before resetting to `Disconnected`. |
 | `grace-period` | Duration | `"30s"` | Drain period after a scheduled contact window ends for in-flight bundles. |
-| `idle-timeout` | Duration | `null` (disabled) | Optional inactivity timeout to close an idle ARQ session. |
+| `idle-timeout` | Duration | `"2min"` | Inactivity timeout to close an idle ARQ session (`null` disables). |
 | `peers` | List | `[]` | Known remote stations and optional contact schedules. |
 
 Each entry in `peers` supports:
@@ -95,16 +95,16 @@ clas:
     control-addr: "127.0.0.1:8300"
     data-addr: "127.0.0.1:8301"
     bandwidth: 2300
-    connect-timeout: "30s"
+    connect-timeout: "3min"
     grace-period: "30s"
-    idle-timeout: "60s"
+    idle-timeout: "2min"
     peers:
       # Recurring HF contact window every 30 minutes for 5 minutes
       - callsign: "VA3NB"
         schedule:
           type: "recurring"
           cron: "*/30 * * * *"
-          duration: "5m"
+          duration: "5min"
 
       # Passive/inbound peer (no outbound schedule; accepts incoming calls)
       - callsign: "VE3YCA"
@@ -130,9 +130,9 @@ type = "mercury-arq"
 control-addr = "127.0.0.1:8300"
 data-addr = "127.0.0.1:8301"
 bandwidth = 2300
-connect-timeout = "30s"
+connect-timeout = "3min"
 grace-period = "30s"
-idle-timeout = "60s"
+idle-timeout = "2min"
 
 [[clas.peers]]
 callsign = "VA3NB"
@@ -140,7 +140,7 @@ callsign = "VA3NB"
 [clas.peers.schedule]
 type = "recurring"
 cron = "*/30 * * * *"
-duration = "5m"
+duration = "5min"
 
 [[routes]]
 pattern = "dtn://va3nb/*"
@@ -150,6 +150,29 @@ next-hop = "dtn://va3nb/"
 
 > [!NOTE]
 > Contact schedules also support `type: "one-shot"` with ISO-8601 `start` and `end` timestamps for single planned passes or scheduled nets.
+
+### 3.4 External Modem & `rigctld` Auto-Launch + `process-policy`
+
+`dtnpm` can automatically launch and supervise an external modem (`modem-process`) and/or a Hamlib `rigctld` CAT daemon (`cat-control.process`) on startup, CLA reload, and before scheduled/manual contact windows:
+
+- **Control-address availability probe:** Before spawning, `dtnpm` checks whether the modem control/KISS-TCP socket (`control-addr` or `transport.server-addr`) or `rigctld-addr` is already reachable over TCP. If an external daemon is already running there, `dtnpm` skips spawning (and will launch on demand later if that external daemon stops). Multiple CLAs sharing the same `rigctld-addr` share a single supervisor.
+- **Host-only `[process-policy]` trust boundary:** Standard binaries (`direwolf`, `mercury`, `rigctld`, `rigctl`, `esp-pdu-tnc`, `kissattach`, `tncattach`, `soundmodem`, `ardopcf`, `vara`, `pat`) in system directories (`/usr/bin`, `/usr/local/bin`, `/bin`, `/sbin`, `/usr/sbin`) are allowed by default. To experiment with custom/local builds without opening WebUI-to-RCE risks, configure `process-policy` in your local `config.toml` / `config.yaml` (never editable via the WebUI/REST API):
+
+```toml
+[process-policy]
+# Approve non-world-writable directories for both local config and WebUI selection:
+allowed-dirs = ["/opt/hamradio/bin"]
+
+# Approve extra binary names (in system dirs) or exact executable paths:
+allowed-binaries = ["my-experimental-modem", "/opt/dev/rigctld-fork"]
+
+# Optional: trust any non-world-writable binary + exact args/working-dir declared
+# directly in the local config file (WebUI cannot alter its path or args):
+allow-custom-binaries-from-config = true
+```
+
+> [!IMPORTANT]
+> Execution invariants are always enforced: no shell invocation, no NUL/newline/`..` characters, no volatile directories (`/tmp`, `/var/tmp`, `/dev/shm`), and neither the binary, its canonicalized symlink target, its parent directory, nor `working-dir` may be world-writable (`chmod o-w`). When running under a hardened `systemd` unit (e.g. `ProtectHome=true`), place custom binaries under a non-home directory such as `/opt/hamradio/bin`.
 
 ---
 
