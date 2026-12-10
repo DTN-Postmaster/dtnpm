@@ -119,10 +119,7 @@ impl HamServer {
                 .and_then(|n| n.to_str())
                 .map(|s| s.to_string());
 
-            let meta_store = Arc::new(
-                SqliteStorage::new(db_dir, db_name, true)
-                    .context("Failed to initialize SQLite metadata storage")?,
-            );
+            let meta_store = Arc::new(open_or_migrate_metadata_storage(db_dir, db_name, &db_path)?);
             let bundle_store = Arc::new(LocalDiskStorage::new(Some(bundle_dir), Some(false), true));
             let app_store = InternalStorage::new_disk_with_quota(
                 &data_dir,
@@ -1187,5 +1184,381 @@ impl HamServer {
     #[must_use]
     pub fn keystore(&self) -> Arc<DirectionalKeyStore> {
         self.keystore.clone()
+    }
+}
+
+type LegacyTombstone = (Vec<u8>, String, String);
+
+fn append_suffix(path: &std::path::Path, suffix: &str) -> std::path::PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    std::path::PathBuf::from(os)
+}
+
+fn backup_file_restricted(src: &std::path::Path, dst: &std::path::Path) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut src_file = std::fs::File::open(src)
+            .with_context(|| format!("Failed to open {} for backup", src.display()))?;
+        let mut dst_file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(dst)
+            .with_context(|| format!("Failed to create restricted backup {}", dst.display()))?;
+        std::io::copy(&mut src_file, &mut dst_file)
+            .with_context(|| format!("Failed copying {} to {}", src.display(), dst.display()))?;
+        dst_file
+            .sync_all()
+            .with_context(|| format!("Failed syncing backup {}", dst.display()))?;
+        std::fs::set_permissions(dst, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("Failed setting 0600 permissions on {}", dst.display()))?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::copy(src, dst)
+            .with_context(|| format!("Failed copying {} to {}", src.display(), dst.display()))?;
+        Ok(())
+    }
+}
+
+fn checkpoint_and_read_legacy_tombstones(db_path: &std::path::Path) -> Vec<LegacyTombstone> {
+    let conn = match rusqlite::Connection::open(db_path) {
+        Ok(c) => {
+            if let Err(e) =
+                c.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA wal_checkpoint(TRUNCATE);")
+            {
+                warn!(
+                    "Could not checkpoint legacy SQLite WAL on {} before migration: {}",
+                    db_path.display(),
+                    e
+                );
+            }
+            c
+        }
+        Err(rw_err) => match rusqlite::Connection::open_with_flags(
+            db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        ) {
+            Ok(c) => {
+                warn!(
+                    "Opened legacy SQLite metadata store {} read-only ({rw_err}); skipping WAL checkpoint",
+                    db_path.display()
+                );
+                c
+            }
+            Err(ro_err) => {
+                warn!(
+                    "Could not open legacy SQLite metadata store {} to read tombstones: {} (ro: {})",
+                    db_path.display(),
+                    rw_err,
+                    ro_err
+                );
+                return Vec::new();
+            }
+        },
+    };
+
+    let mut stmt = match conn
+        .prepare("SELECT bundle_id, expiry, received_at FROM bundles WHERE bundle IS NULL")
+    {
+        Ok(s) => s,
+        Err(e) => {
+            warn!(
+                "Could not query legacy tombstones from {}: {}",
+                db_path.display(),
+                e
+            );
+            return Vec::new();
+        }
+    };
+
+    let rows = match stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, Vec<u8>>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+        ))
+    }) {
+        Ok(r) => r,
+        Err(e) => {
+            warn!(
+                "Failed reading legacy tombstones from {}: {}",
+                db_path.display(),
+                e
+            );
+            return Vec::new();
+        }
+    };
+
+    let mut tombstones = Vec::new();
+    let mut skipped = 0usize;
+    for row in rows {
+        match row {
+            Ok(t) => tombstones.push(t),
+            Err(_) => skipped += 1,
+        }
+    }
+    if skipped > 0 {
+        warn!(
+            "Skipped {} unreadable tombstone row(s) while migrating {}",
+            skipped,
+            db_path.display()
+        );
+    }
+    tombstones
+}
+
+fn reinsert_tombstones(
+    db_path: &std::path::Path,
+    tombstones: &[LegacyTombstone],
+) -> anyhow::Result<()> {
+    if tombstones.is_empty() {
+        return Ok(());
+    }
+    let mut conn = rusqlite::Connection::open(db_path)
+        .with_context(|| format!("Failed to open migrated DB {}", db_path.display()))?;
+    conn.execute_batch("PRAGMA busy_timeout = 5000;")
+        .context("Failed setting busy_timeout on migrated DB")?;
+    let tx = conn
+        .transaction()
+        .context("Failed starting tombstone migration transaction")?;
+    {
+        let mut stmt = tx
+            .prepare(
+                "INSERT OR IGNORE INTO bundles (bundle_id, expiry, received_at) VALUES (?1, ?2, ?3)",
+            )
+            .context("Failed preparing tombstone insert")?;
+        for (bundle_id, expiry, received_at) in tombstones {
+            stmt.execute((bundle_id, expiry, received_at))
+                .context("Failed inserting migrated tombstone")?;
+        }
+    }
+    tx.commit()
+        .context("Failed committing migrated tombstones")?;
+    Ok(())
+}
+
+/// Opens the SQLite metadata store, automatically migrating legacy schema
+/// histories (where upstream `hardy-sqlite-storage` squashed or altered
+/// historical migrations) while backing up the old DB, preserving tombstones,
+/// and letting `Bpa::start(true)` re-ingest live bundles from payload storage.
+fn open_or_migrate_metadata_storage(
+    db_dir: Option<std::path::PathBuf>,
+    db_name: Option<String>,
+    db_path: &std::path::Path,
+) -> anyhow::Result<SqliteStorage> {
+    match SqliteStorage::new(db_dir.clone(), db_name.clone(), true) {
+        Ok(store) => Ok(store),
+        Err(hardy_sqlite_storage::Error::Migration(
+            err @ (hardy_sqlite_storage::MigrationError::MissingHistoric(_)
+            | hardy_sqlite_storage::MigrationError::ExtraHistoric(_)
+            | hardy_sqlite_storage::MigrationError::AlteredHistoric(_)),
+        )) => {
+            warn!(
+                "SQLite metadata store {} has incompatible legacy schema history ({err}); migrating metadata index in place (live bundles will be re-ingested from payload storage)",
+                db_path.display()
+            );
+
+            let tombstones = checkpoint_and_read_legacy_tombstones(db_path);
+            let backup_path = append_suffix(db_path, ".pre-migration.bak");
+            backup_file_restricted(db_path, &backup_path)?;
+
+            std::fs::remove_file(db_path).with_context(|| {
+                format!(
+                    "Failed to remove legacy metadata DB {} during migration",
+                    db_path.display()
+                )
+            })?;
+            for suffix in ["-wal", "-shm"] {
+                let aux_path = append_suffix(db_path, suffix);
+                if aux_path.exists() {
+                    let _ = std::fs::remove_file(&aux_path);
+                }
+            }
+
+            let store = match SqliteStorage::new(db_dir, db_name, true) {
+                Ok(s) => s,
+                Err(init_err) => {
+                    if let Err(restore_err) = std::fs::copy(&backup_path, db_path) {
+                        warn!(
+                            "Failed to restore backup {} to {} after migration failure: {}",
+                            backup_path.display(),
+                            db_path.display(),
+                            restore_err
+                        );
+                    }
+                    return Err(init_err).context(
+                        "Failed to initialize SQLite metadata storage after schema migration",
+                    );
+                }
+            };
+
+            reinsert_tombstones(db_path, &tombstones)?;
+            info!(
+                "Migrated SQLite metadata store {} cleanly ({} tombstone(s) preserved; backup at {})",
+                db_path.display(),
+                tombstones.len(),
+                backup_path.display()
+            );
+
+            Ok(store)
+        }
+        Err(e) => Err(e).context("Failed to initialize SQLite metadata storage"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn create_legacy_db(db_path: &std::path::Path, schema_rows_sql: &str) {
+        let conn = rusqlite::Connection::open(db_path).unwrap();
+        conn.execute_batch(&format!(
+            r#"
+            PRAGMA journal_mode = WAL;
+            CREATE TABLE schema_versions (
+                seq_no INTEGER UNIQUE NOT NULL,
+                file_name TEXT UNIQUE NOT NULL,
+                hash BLOB NOT NULL,
+                timestamp TEXT NOT NULL
+            );
+            {schema_rows_sql}
+            CREATE TABLE bundles (
+                id INTEGER PRIMARY KEY,
+                bundle_id BLOB NOT NULL UNIQUE,
+                expiry TEXT NOT NULL,
+                received_at TEXT NOT NULL,
+                status_code INTEGER,
+                status_param1 INTEGER,
+                status_param2 INTEGER,
+                status_param3 TEXT,
+                bundle BLOB,
+                retain INTEGER NOT NULL DEFAULT 0
+            ) STRICT;
+            INSERT INTO bundles (bundle_id, expiry, received_at)
+                VALUES (X'DEADBEEF', '2026-12-31T00:00:00Z', '2026-11-26T00:00:00Z');
+            INSERT INTO bundles (bundle_id, expiry, received_at, status_code, bundle)
+                VALUES (X'CAFEBABE', '2026-12-31T00:00:00Z', '2026-11-26T00:00:00Z', 1, X'0102');
+            "#
+        ))
+        .unwrap();
+    }
+
+    #[test]
+    fn test_open_or_migrate_metadata_storage_upgrades_legacy_schema_and_preserves_tombstones() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("bundles.db");
+
+        create_legacy_db(
+            &db_path,
+            "INSERT INTO schema_versions (seq_no, file_name, hash, timestamp) VALUES \
+                (1, 'schemas/01_setup.sql', X'00', '2026-11-26 00:00:00'), \
+                (2, 'schemas/02_legacy.sql', X'01', '2026-11-26 00:00:00'), \
+                (4, 'schemas/04_forward_retain.sql', X'02', '2026-11-26 00:00:00');",
+        );
+
+        let err = SqliteStorage::new(
+            Some(dir.path().to_path_buf()),
+            Some("bundles.db".to_string()),
+            true,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            hardy_sqlite_storage::Error::Migration(
+                hardy_sqlite_storage::MigrationError::MissingHistoric(_)
+            )
+        ));
+
+        let store = open_or_migrate_metadata_storage(
+            Some(dir.path().to_path_buf()),
+            Some("bundles.db".to_string()),
+            &db_path,
+        )
+        .expect("legacy DB should migrate cleanly");
+        drop(store);
+
+        let backup_path = dir.path().join("bundles.db.pre-migration.bak");
+        assert!(backup_path.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&backup_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Verify WAL was checkpointed into the backup before copying.
+        let bak_conn = rusqlite::Connection::open(&backup_path).unwrap();
+        let bak_tombstones: Vec<Vec<u8>> = bak_conn
+            .prepare("SELECT bundle_id FROM bundles WHERE bundle IS NULL")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(bak_tombstones, vec![vec![0xDE, 0xAD, 0xBE, 0xEF]]);
+        drop(bak_conn);
+
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let tombstones: Vec<Vec<u8>> = conn
+            .prepare("SELECT bundle_id FROM bundles WHERE bundle IS NULL")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(tombstones, vec![vec![0xDE, 0xAD, 0xBE, 0xEF]]);
+        drop(conn);
+
+        SqliteStorage::new(
+            Some(dir.path().to_path_buf()),
+            Some("bundles.db".to_string()),
+            true,
+        )
+        .expect("migrated DB should reopen cleanly");
+    }
+
+    #[test]
+    fn test_open_or_migrate_metadata_storage_handles_altered_and_extra_historic() {
+        for (label, sql) in [
+            (
+                "extra_historic",
+                "INSERT INTO schema_versions (seq_no, file_name, hash, timestamp) VALUES \
+                    (1, 'schemas/01_setup.sql', X'00', '2026-11-26 00:00:00'), \
+                    (99, 'schemas/99_extra.sql', X'01', '2026-11-26 00:00:00');",
+            ),
+            (
+                "altered_historic",
+                "INSERT INTO schema_versions (seq_no, file_name, hash, timestamp) VALUES \
+                    (1, 'schemas/01_setup.sql', X'DEADBEEF', '2026-11-26 00:00:00');",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("bundles.db");
+            create_legacy_db(&db_path, sql);
+
+            let store = open_or_migrate_metadata_storage(
+                Some(dir.path().to_path_buf()),
+                Some("bundles.db".to_string()),
+                &db_path,
+            )
+            .unwrap_or_else(|e| panic!("{label} migration should succeed: {e}"));
+            drop(store);
+
+            SqliteStorage::new(
+                Some(dir.path().to_path_buf()),
+                Some("bundles.db".to_string()),
+                true,
+            )
+            .unwrap_or_else(|e| panic!("{label} migrated DB should reopen: {e}"));
+        }
     }
 }
