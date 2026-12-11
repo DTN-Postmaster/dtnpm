@@ -55,3 +55,8 @@ Before finalizing a task or creating a commit, you must run:
    - `cargo check --offline --no-default-features --features "webui-remote"`
    - `cargo check --offline --no-default-features --features "minimal"`
 5. Security audit: `./scripts/check-security.sh --strict`
+6. Deterministic anti-regression & parity gates:
+   - `python3 ./scripts/check-adr-invariants.py .` (ADR 16 invariants, no `#[allow(deprecated)]` in production `src/`, ADR index completeness, `ui/dist` integrity)
+   - `python3 ./scripts/check-parity.py` (cross-repo UI & verification script parity)
+   - `python3 ./scripts/check-doc-links.py .` (GitHub-valid Markdown links)
+   - At workspace root: `make check-all` and `make install-hooks`

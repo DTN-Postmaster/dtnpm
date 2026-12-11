@@ -15,8 +15,8 @@ Provide the standalone `dtnpm` BPA daemon, the interactive configuration assista
 ## 🧭 WebUI Navigation & Sub-Tab Architecture
 
 - **Global Navbar (`dtnpm-web-core/ui/src/components/Navbar.tsx`)**: Reserved strictly for top-level operational workflows (`NavTabId`: `'station' | 'chat' | 'files' | 'senml' | 'send'` — `Station`, `Chat`, `Files`, `SenML`, `Send Bundle`). Do **not** promote administrative, routing, filtering, security, storage, or diagnostic screens to the global navbar.
-- **Station Sub-Tabs (`dtnpm-web-core/ui/src/components/ConfigView.tsx`)**: Station administration and routing/policy panels MUST live as sub-tabs under **Station** (`StationSubTab`) in the exact order: `Links & Radio` (`radio`) → `Routing (RIB)` (`routes`) → `Rego Routing` (`rego_routing`) → `BPSec Security` (`security`) → `Storage & Bundles` (`bundles`) → `Logs & Diagnostics` (`logs`) → `JSON Config` (`advanced`). Module-backed sub-tabs (such as `rego_routing`) must be capability-gated via `enabledModules` (`/api/capabilities`).
-- **Shared Component Parity**: Keep shared UI components (`SecurityBadge.tsx`, `utils/markdown.ts`, API types) synchronized across `dtnpm-web-core/ui`, `dtnpm-mod-*/ui`, and `template-dtnpm-mod/ui`.
+- **Station Sub-Tabs (`dtnpm-web-core/ui/src/components/ConfigView.tsx`)**: Station administration and routing/policy panels MUST live as sub-tabs under **Station** (`StationSubTab`) in the exact order: `Links & Radio` (`radio`) → `Atlas` (`atlas`) → `Routing (RIB)` (`routes`) → `Rego Routing` (`rego_routing`) → `BPSec Security` (`security`) → `Storage & Bundles` (`bundles`) → `Logs & Diagnostics` (`logs`) → `JSON Config` (`advanced`). Module-backed sub-tabs (such as `rego_routing`) must be capability-gated via `enabledModules` (`/api/capabilities`).
+- **Shared Component Parity**: Shared UI primitives (`SecurityBadge.tsx`, `utils/markdown.ts`) live canonically in `dtnpm-web-core/ui/src/` (imported via `@dtnpm/web-core-ui/*`), while module views (`ChatView.tsx`, `FilesView.tsx`, `SenmlView.tsx`, `RegoRoutingView.tsx`) live canonically in `dtnpm-mod-*/ui/src/` (imported by `dtnpm-web-core/ui` via `@dtnpm/mod-*-ui` Vite aliases). Never duplicate these files across repos; enforced deterministically via `./scripts/check-parity.py` (and `make check-parity` at workspace root). Whenever `dtnpm-web-core/ui/src/` or linked module UI sources change, rebuild `dtnpm-web-core/ui/dist/` (`pnpm build`).
 
 ---
 
@@ -59,8 +59,9 @@ Every agent and developer working on this repository MUST integrate the followin
    - Production code (`src/lib.rs`, `src/main.rs`, `src/bin/*.rs`) MUST be 100% free of `.unwrap()`, `.expect()`, and `panic!` macro invocations.
    - Use error propagation `?`, `.ok_or_else()`, or `thiserror` / `anyhow` error types.
    - Strict linter enforced in CI and pre-commit: `-D warnings -D clippy::unwrap_used -D clippy::panic`.
-2. **Architecture Process and Traceability (ADR)**:
+2. **Architecture Process and Traceability (ADR) & Deprecation Discipline**:
    - Any architectural decision, protocol evolution, or component addition MUST be documented in the `adr/` directory as a numbered Architectural Decision Record, and indexed in [adr/README.md](adr/README.md).
+   - **ADR Superseding & Deprecation Discipline**: Whenever an ADR supersedes a previous mechanism (e.g., ADR 16 replacing the background expiration reaper with synchronous 4-tier LRU eviction), immediately delete or mark `#[deprecated]` the old entrypoint in the same commit, forbid `#[allow(deprecated)]` in production `src/`, update stale log/UI copy/docs, and add both a regression test and a deterministic check in `./scripts/check-adr-invariants.py`.
 3. **Robustness and Resource Bounding**:
    - Always bound memory allocations, stream reads (`.take()`), concurrent process semaphores, and peer tracking tables.
    - Prevent Denial-of-Service (DoS) attacks via memory exhaustion (OOM) or CPU saturation.
@@ -88,9 +89,11 @@ Before ANY task finalization or commit proposal, you must run:
   - `pnpm build` and `pnpm test:e2e` inside `../dtnpm-web-core/ui` (and `pnpm test:e2e` in modified `../dtnpm-mod-*/ui` directories with Playwright suites)
   - Verify zero non-English UI strings remain across touched `.ts`/`.tsx`/`.html` files and Playwright assertions
 - **Full Security Audit**: `./scripts/check-security.sh --strict`
+- **ADR & Anti-Regression Invariants**: `python3 ./scripts/check-adr-invariants.py .`
+- **Cross-Repo UI & Script Parity**: `python3 ./scripts/check-parity.py` (or `make check-all` at workspace root)
 - **Documentation Links**: `python3 ./scripts/check-doc-links.py .` (or `make check-links` at workspace root)
 - **Code Coverage**: `./scripts/check-coverage.sh --summary-only`
-- **Install Local Git Hooks**: `./scripts/install-hooks.sh`
+- **Install Local Git Hooks**: `./scripts/install-hooks.sh` (or `make install-hooks` at workspace root)
 
 ---
 

@@ -56,6 +56,8 @@ This document formalizes the conventions, coding standards, and robustness requi
 
 ---
 
-## 6. Architectural Traceability (ADR)
+## 6. Architectural Traceability (ADR) & Deprecation Discipline
 
 - Any modification to structure, data models, or security protocols must be recorded in a new ADR in `adr/` and referenced in `adr/README.md`.
+- **Superseding Old Mechanisms**: When an ADR replaces an older mechanism (e.g., ADR 16 replacing ADR 13's background reaper), immediately delete or mark `#[deprecated]` the old entrypoint in the same commit, forbid `#[allow(deprecated)]` in production `src/`, and update stale log messages, READMEs, and UI strings.
+- **Cross-Repo UI & Script Parity**: Shared UI primitives (`SecurityBadge.tsx`, `utils/markdown.ts`) live canonically in `dtnpm-web-core/ui/src/` (`@dtnpm/web-core-ui/*`), module views (`ChatView.tsx`, `FilesView.tsx`, `SenmlView.tsx`, `RegoRoutingView.tsx`) live canonically in `dtnpm-mod-*/ui/src/` (`@dtnpm/mod-*-ui` Vite aliases), and shared verification scripts (`check-parity.py`, `check-adr-invariants.py`) are synchronized across sibling repositories.

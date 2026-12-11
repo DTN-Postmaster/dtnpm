@@ -1,5 +1,7 @@
 #![cfg(all(feature = "node", feature = "mod-rego-routing"))]
 
+mod common;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -62,6 +64,10 @@ async fn test_atlas_service_text_cbor_exclusions_and_rate_limit() {
             in_memory: true,
             ..Default::default()
         },
+        grpc: dtnpm::config::GrpcConfig {
+            enabled: false,
+            ..Default::default()
+        },
         atlas: AtlasYamlConfig {
             enabled: true,
             grid: Some("JN18".to_string()),
@@ -86,7 +92,7 @@ async fn test_atlas_service_text_cbor_exclusions_and_rate_limit() {
         HeardObservation::new("HIDDEN1", "merc_hf", "mercury-arq", HeardSource::Beacon);
     cla_mgr.record_heard(obs_hidden).await;
 
-    let server_handle = tokio::spawn(async move { server.run().await });
+    let server_handle = common::RunningHamServer::spawn(server);
     tokio::time::sleep(Duration::from_millis(150)).await;
 
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(8);
@@ -231,7 +237,7 @@ async fn test_atlas_service_text_cbor_exclusions_and_rate_limit() {
     );
 
     sink.unregister().await;
-    server_handle.abort();
+    server_handle.shutdown().await;
 }
 
 #[tokio::test]
@@ -268,6 +274,10 @@ async fn test_atlas_service_bpsec_strict_policy_and_signed_reply() {
             in_memory: true,
             ..Default::default()
         },
+        grpc: dtnpm::config::GrpcConfig {
+            enabled: false,
+            ..Default::default()
+        },
         atlas: AtlasYamlConfig {
             enabled: true,
             rate_limit_secs: 0,
@@ -296,7 +306,7 @@ async fn test_atlas_service_bpsec_strict_policy_and_signed_reply() {
         .await
         .unwrap();
 
-    let server_handle = tokio::spawn(async move { server.run().await });
+    let server_handle = common::RunningHamServer::spawn(server);
     tokio::time::sleep(Duration::from_millis(150)).await;
 
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(4);
@@ -371,7 +381,7 @@ async fn test_atlas_service_bpsec_strict_policy_and_signed_reply() {
     );
 
     sink.unregister().await;
-    server_handle.abort();
+    server_handle.shutdown().await;
 }
 
 #[cfg(feature = "web-core")]
@@ -386,6 +396,10 @@ async fn test_web_api_atlas_query_on_dtn_only_station() {
         node_id: "dtn://f4web/".to_string(),
         storage: StorageConfig {
             in_memory: true,
+            ..Default::default()
+        },
+        grpc: dtnpm::config::GrpcConfig {
+            enabled: false,
             ..Default::default()
         },
         web: Some(dtnpm::config::WebConfig {
@@ -406,8 +420,29 @@ async fn test_web_api_atlas_query_on_dtn_only_station() {
     obs.grid = Some("JN18".to_string());
     server.cla_manager().record_heard(obs).await;
 
+    server.bpa().start(true).await;
+    let dir = Arc::new(dtnpm_core::atlas::AtlasDirectory::new(
+        "dtn://f4web/",
+        Some("F4WEB".to_string()),
+        dtnpm_core::atlas::AtlasConfig {
+            grid: Some("JN18".to_string()),
+            ..Default::default()
+        },
+        server.cla_manager(),
+        None,
+        None,
+    ));
+    let atlas_svc = Arc::new(dtnpm::atlas_service::DtnpmAtlasService::new(
+        dir,
+        server.keystore(),
+    ));
+    server
+        .bpa()
+        .register_service(Bpv7Service::Dtn("atlas".into()), atlas_svc)
+        .await
+        .unwrap();
+
     let router = server.create_web_router().await.unwrap();
-    let server_handle = tokio::spawn(async move { server.run().await });
     tokio::time::sleep(Duration::from_millis(150)).await;
 
     let req = Request::builder()
@@ -434,5 +469,5 @@ async fn test_web_api_atlas_query_on_dtn_only_station() {
     assert_eq!(json["heard"].as_array().unwrap().len(), 1);
     assert_eq!(json["heard"][0]["callsign"], "STATB");
 
-    server_handle.abort();
+    server.shutdown().await;
 }

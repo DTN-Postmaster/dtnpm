@@ -909,12 +909,9 @@ impl HamServer {
             }
         }
 
-        // Start storage quota & expiration reaper
-        let _reaper = dtnpm_core::internal_storage::spawn_expiration_reaper(
-            self.internal_storage.clone(),
-            self.service_tracker.clone(),
-            self.tasks.cancel_token().clone(),
-        );
+        // Per ADR 16, expired application bundles (chat & files) are intentionally retained in
+        // SQLite with visual expiration indicators and only evicted synchronously via the 4-tier
+        // LRU quota cascade (`InternalStorage::ensure_capacity`) on insertion.
         info!(
             "Application storage quota active: max {} bytes (visual lifetime expiration enabled)",
             self.internal_storage.max_storage_bytes()
