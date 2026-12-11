@@ -23,6 +23,26 @@ jobs:
         with:
           repository: dtn-postmaster/dtnpm-web-core
           path: dtn-postmaster/dtnpm-web-core
+      - name: Checkout dtnpm-mod-chat
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: dtn-postmaster/dtnpm-mod-chat
+          path: dtn-postmaster/dtnpm-mod-chat
+      - name: Checkout dtnpm-mod-files
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: dtn-postmaster/dtnpm-mod-files
+          path: dtn-postmaster/dtnpm-mod-files
+      - name: Checkout dtnpm-mod-senml
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: dtn-postmaster/dtnpm-mod-senml
+          path: dtn-postmaster/dtnpm-mod-senml
+      - name: Checkout dtnpm-mod-rego-routing
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: dtn-postmaster/dtnpm-mod-rego-routing
+          path: dtn-postmaster/dtnpm-mod-rego-routing
       - name: Checkout dtnpm
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -97,6 +117,26 @@ jobs:
         with:
           repository: dtn-postmaster/dtnpm-web-core
           path: dtn-postmaster/dtnpm-web-core
+      - name: Checkout dtnpm-mod-chat
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: dtn-postmaster/dtnpm-mod-chat
+          path: dtn-postmaster/dtnpm-mod-chat
+      - name: Checkout dtnpm-mod-files
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: dtn-postmaster/dtnpm-mod-files
+          path: dtn-postmaster/dtnpm-mod-files
+      - name: Checkout dtnpm-mod-senml
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: dtn-postmaster/dtnpm-mod-senml
+          path: dtn-postmaster/dtnpm-mod-senml
+      - name: Checkout dtnpm-mod-rego-routing
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: dtn-postmaster/dtnpm-mod-rego-routing
+          path: dtn-postmaster/dtnpm-mod-rego-routing
       - name: Checkout dtnpm-cla-ltp-kiss
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -288,6 +328,26 @@ jobs:
         with:
           repository: dtn-postmaster/dtnpm-web-core
           path: dtn-postmaster/dtnpm-web-core
+      - name: Checkout dtnpm-mod-chat
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: dtn-postmaster/dtnpm-mod-chat
+          path: dtn-postmaster/dtnpm-mod-chat
+      - name: Checkout dtnpm-mod-files
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: dtn-postmaster/dtnpm-mod-files
+          path: dtn-postmaster/dtnpm-mod-files
+      - name: Checkout dtnpm-mod-senml
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: dtn-postmaster/dtnpm-mod-senml
+          path: dtn-postmaster/dtnpm-mod-senml
+      - name: Checkout dtnpm-mod-rego-routing
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: dtn-postmaster/dtnpm-mod-rego-routing
+          path: dtn-postmaster/dtnpm-mod-rego-routing
       - name: Checkout dtnpm-cla-ltp-kiss
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
