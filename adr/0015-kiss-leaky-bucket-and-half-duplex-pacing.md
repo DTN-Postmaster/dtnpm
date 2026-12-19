@@ -1,7 +1,12 @@
 # ADR 15: KISS Transport Leaky-Bucket Rate Limiter & Half-Duplex Checkpoint Pacing
 
 ## Status
-Accepted
+Accepted (Amended by [ADR 24](0024-cla-runtime-supervisor-live-cockpit-and-kiss-hardware-abstraction.md))
+
+> [!IMPORTANT]
+> **Amended by [ADR 24](0024-cla-runtime-supervisor-live-cockpit-and-kiss-hardware-abstraction.md) (§3 TNC Control Delegation)**:
+> - Explicit operator-invoked KISS timing (`TXDELAY 0x01`, `Persistence 0x02`, `SlotTime 0x03`, `TxTail 0x04`) and `SetHardware (0x06)` commands via `POST /api/v1/clas/{name}/hardware` are permitted for live TNC administration.
+> - **Retained Invariant**: Zero unsolicited KISS control frames are emitted during normal LTP TX operation in `hardy-ltp-cla`; leaky-bucket rate limiting and half-duplex checkpoint pacing remain purely software-driven.
 
 ## Context
 Amateur radio and satellite DTN deployments using the Licklider Transmission Protocol (LTP, RFC 5326) over KISS framing (TCP or serial TNCs) present specific physical and link-layer constraints:
@@ -30,9 +35,10 @@ We introduce two orthogonal, independently configurable flow-control mechanisms 
     - The outbound transmission queue pauses for a fixed duration (`dwell_time: Duration`, e.g. 500ms) after every Checkpoint to release PTT and allow peer turnaround, then automatically resumes.
 - **Independence:** The Leaky-Bucket and the Checkpoint Pacing mechanisms are completely decoupled and can be used individually, together, or neither (full-duplex unthrottled).
 
-### 3. TNC Control Delegation
+### 3. TNC Control Delegation *(Amended by [ADR 24](0024-cla-runtime-supervisor-live-cockpit-and-kiss-hardware-abstraction.md))*
 - Pure software application-level pacing in `hardy-ltp-cla`.
-- No raw KISS control commands (e.g. `0x01 TXDELAY`, `0x05 FullDuplex`) are generated on the link; hardware TNC settings remain managed by the operator or host TNC configuration.
+- Zero unsolicited KISS control commands (e.g. `0x01 TXDELAY`, `0x05 FullDuplex`, `0x06 SetHardware`) are emitted during normal LTP TX operation; hardware TNC settings remain under operator control.
+- Per [ADR 24](0024-cla-runtime-supervisor-live-cockpit-and-kiss-hardware-abstraction.md), explicit operator-invoked KISS timing and `SetHardware (0x06)` commands submitted via `POST /api/v1/clas/{name}/hardware` are permitted on demand.
 
 ## Consequences
 - Protects low-cost amateur radio TNC hardware from buffer exhaustion.

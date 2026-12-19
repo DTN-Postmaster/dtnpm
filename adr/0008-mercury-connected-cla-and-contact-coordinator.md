@@ -1,10 +1,11 @@
 # ADR 8: Mercury Connected CLA and Shared Contact Coordinator
 
 ## Status
-Accepted (Amended by [ADR 26](0026-cla-lifecycle-invariants-and-lossless-config-persistence.md) and P2-06 reconciliation: 5-field minute-granularity cron & `dtnpm-cla-hqfbp-kiss` `ContactCoordinator` integration)
+Accepted (Amended by [ADR 26](0026-cla-lifecycle-invariants-and-lossless-config-persistence.md) and P2-06 reconciliation: 5-field minute-granularity cron & `dtnpm-cla-hqfbp-kiss` `ContactCoordinator` integration; Decision 1 wire framing superseded by [`dtnpm-cla-mercury-arq` ADR 0003](https://github.com/DTN-Postmaster/dtnpm-cla-mercury-arq/blob/main/adr/0003-cscl-v02-framing-and-link-control.md))
 
 > [!IMPORTANT]
-> **Amended by [ADR 26](0026-cla-lifecycle-invariants-and-lossless-config-persistence.md)**:
+> **Amended by [ADR 26](0026-cla-lifecycle-invariants-and-lossless-config-persistence.md) & Partially Superseded by [`dtnpm-cla-mercury-arq` ADR 0003](https://github.com/DTN-Postmaster/dtnpm-cla-mercury-arq/blob/main/adr/0003-cscl-v02-framing-and-link-control.md)**:
+> - **CSCL v02 Wire Framing (`dtnpm-cla-mercury-arq` ADR 0003)**: CSCL (`draft-f4jxq-dtn-cscl-02`) COBS + CRC-16/CCITT-FALSE framing is now the standard data-channel protocol for Mercury ARQ and future ARQ CLAs, superseding Decision 1's original 4-byte big-endian `u32` length-prefixed framing (`[Length: 4 bytes][Bundle CBOR]`).
 > - `ContactCoordinator` in schedule or one-shot mode must remain dormant at daemon startup (no dials, no modem subprocess) unless catching up mid-window.
 > - Failed modem/peer connections must use exponential backoff with jitter (reset on connect and on pause/disable, optional `max_retries`, hard stop on window expiry).
 > - CLA abort/pause/disable cascades immediately to all peers with immediate TX abort and inbound rejection, reusing runtime structures in-place.
@@ -21,7 +22,7 @@ Furthermore, the RADIANT project proposal specifies that node identifiers for am
 A dedicated crate `dtnpm-cla-mercury-arq` (originally `mercury-cla/` / `hardy-mercury-cla`) implements the execution endpoint for Mercury's connected ARQ mode:
 - **Control Interface (TCP 8300)**: Issues `CONNECT <my_callsign> <peer_callsign>` and `DISCONNECT` commands; monitors for status responses (`CONNECTED <my_call> <peer_call> <bps>`, `DISCONNECTED`).
 - **Data Interface (TCP 8301)**: Carries bundle traffic.
-- **Wire Framing**: 4-byte big-endian `u32` length-prefixed raw CBOR bundles (`[Length: 4 bytes][Bundle CBOR]`).
+- **Wire Framing** *(Superseded by [`dtnpm-cla-mercury-arq` ADR 0003](https://github.com/DTN-Postmaster/dtnpm-cla-mercury-arq/blob/main/adr/0003-cscl-v02-framing-and-link-control.md))*: Originally specified as 4-byte big-endian `u32` length-prefixed raw CBOR bundles (`[Length: 4 bytes][Bundle CBOR]`); superseded by **CSCL v02 (`draft-f4jxq-dtn-cscl-02`) COBS + CRC-16/CCITT-FALSE framing**, which is the standard for Mercury ARQ and future ARQ CLAs.
 - **Bidirectional Transfer**: Operates full-duplex session handling—allowing concurrent transmission and reception over the ARQ data stream while connected.
 
 ### 2. Reusable `ContactCoordinator`

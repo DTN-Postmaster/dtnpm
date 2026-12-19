@@ -31,4 +31,4 @@ Please report security vulnerabilities responsibly rather than opening public Gi
 
 ## Coordinated Vulnerability Disclosure & VEX
 
-CycloneDX SBOMs (`sbom.json`) are generated on every CI run. VEX justifications (including `RUSTSEC-2026-0459` `not_affected` for unused SQLite session APIs) are tracked in `.cargo/audit.toml` and `deny.toml`.
+CycloneDX SBOMs (`sbom.json`) are generated on every CI run. Advisory ignores and VEX justifications are tracked in `.cargo/audit.toml` (currently `ignore = []`, with zero active vulnerability ignores after `RUSTSEC-2026-0459` was resolved by upgrading `rusqlite`) and `deny.toml` (currently ignoring only unmaintained transitive-crate notices `RUSTSEC-2026-0543` (`chrono`) and `RUSTSEC-2026-0555` (`chrono-tz`) pulled via `regorus` / `dtnpm-core` pending upstream upgrades).

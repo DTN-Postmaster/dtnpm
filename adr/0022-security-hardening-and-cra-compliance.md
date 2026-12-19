@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted
+Accepted (Amended — P2-09 advisory/VEX sync with `deny.toml` and `.cargo/audit.toml`)
 
 ## Context
 
@@ -28,7 +28,8 @@ At the same time, amateur radio testing and controlled lab deployments require e
    - `dtnping` bounds ping history tracking maps at `10_000` entries; `dtnquery --digest` uses SHA-256 (`sha2`).
 3. **Deployment, Supply Chain & CRA Governance (`CRA-01`, `CRA-02`, `XC-01`, `XC-03`)**:
    - Hardened `dtnpm.service` and `dtn-hdy-ham.service` to run as `User=dtnpm` with `ProtectSystem=strict`, `ProtectHome=true`, and `NoNewPrivileges=true`.
-   - Pinned all CI/Release GitHub Actions to 40-character SHAs with explicit `permissions: contents: read`, removed obsolete `RUSTSEC-2024-0449` ignore, documented VEX `not_affected` for `RUSTSEC-2026-0459`, and added `SECURITY.md`.
+   - Pinned all CI/Release GitHub Actions to 40-character SHAs with explicit `permissions: contents: read`, removed obsolete `RUSTSEC-2024-0449` ignore, initially documented VEX `not_affected` for `RUSTSEC-2026-0459`, and added `SECURITY.md`.
+   - *(Synced — P2-09)*: `RUSTSEC-2026-0459` was subsequently resolved by upgrading `rusqlite` (`libsqlite3-sys`) and removed from `.cargo/audit.toml` and `deny.toml`. Currently `.cargo/audit.toml` has `ignore = []` (zero active vulnerability ignores), and `deny.toml` ignores only the unmaintained transitive-crate notices `RUSTSEC-2026-0543` (`chrono`) and `RUSTSEC-2026-0555` (`chrono-tz`) pulled via `regorus` / `dtnpm-core` pending upstream upgrades.
 
 ## Consequences
 
