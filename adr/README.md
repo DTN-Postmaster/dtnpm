@@ -16,7 +16,7 @@ This directory contains records of the major architectural and design decisions 
 10. [ADR 10: Active DTN Services Tracking and Real-Time SSE Dashboard for `dtn-hdy-ham`](0010-active-services-tracking-and-sse.md)
 11. [ADR 11: Bundle Storage Inspector & Multi-Format Viewer for `dtn-hdy-ham`](0011-bundle-storage-inspector-and-viewer.md)
 12. [ADR 12: Dedicated Interactive Chat Service for `dtn-hdy-ham`](0012-dedicated-interactive-chat-service.md)
-13. [ADR 13: Dedicated Internal Files Service, BUNDLE_LIST Viewer & Sticky Retention Policy](0013-internal-files-service-and-sticky-retention.md)
+13. [ADR 13: Dedicated Internal Files Service, BUNDLE_LIST Viewer & Sticky Retention Policy](0013-internal-files-service-and-sticky-retention.md) *(Amended by ADR 16)*
 14. [ADR 14: Dynamic Static Routing, Out-of-the-Box Gateway Peering & TCPCL Contact Coordinator](0014-dynamic-static-routing-and-tcpcl-peering-coordinator.md) *(Amended by ADR 26)*
 15. [ADR 15: KISS Transport Leaky-Bucket Rate Limiter & Half-Duplex Checkpoint Pacing](0015-kiss-leaky-bucket-and-half-duplex-pacing.md)
 16. [ADR 16: Application Storage Quota, LRU Eviction Cascade & Visual Lifetime Expiration](0016-application-storage-quota-and-visual-expiration.md)
