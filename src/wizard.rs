@@ -549,21 +549,13 @@ pub fn run_wizard<R: BufRead, W: Write>(
         &wizard_auth,
     );
 
-    if let Some(parent) = save_path.parent() {
+    if let Some(parent) = save_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("Failed to create directory {}", parent.display()))?;
     }
 
-    std::fs::write(&save_path, &config_content)
+    HamConfig::atomic_write_file_0600(&save_path, &config_content)
         .with_context(|| format!("Failed to write configuration file {}", save_path.display()))?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&save_path, std::fs::Permissions::from_mode(0o600)).with_context(
-            || format!("Failed to set 0600 permissions on {}", save_path.display()),
-        )?;
-    }
 
     writeln!(
         writer,
@@ -819,5 +811,82 @@ mod tests {
             .unwrap()
             .expect("admin user should verify");
         assert_eq!(verified.role, "Admin");
+    }
+
+    #[test]
+    fn test_wizard_writes_config_atomically_with_0600_mode() -> Result<()> {
+        let dir = tempdir()?;
+        let nested_dir = dir.path().join("nested");
+        let save_target = nested_dir.join("station.toml");
+
+        let input = b"F4SEC\nn\n\n\n\n";
+        let mut reader = &input[..];
+        let mut output = Vec::new();
+
+        let cfg = run_wizard(&mut reader, &mut output, Some(save_target.clone()))?;
+        assert_eq!(cfg.callsign.as_deref(), Some("F4SEC"));
+        assert!(save_target.is_file());
+
+        // Verify no stray sibling `.tmp` files remain after atomic rename.
+        let nested_entries: Vec<_> =
+            std::fs::read_dir(&nested_dir)?.collect::<std::io::Result<Vec<_>>>()?;
+        assert_eq!(nested_entries.len(), 1);
+        assert_eq!(nested_entries[0].path(), save_target);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&save_target)?.permissions().mode() & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                "wizard config file must be created with 0600 mode, got {mode:04o}"
+            );
+        }
+
+        // Overwriting a pre-existing file must replace it atomically (new inode on Unix)
+        // with strict 0600 permissions and no leftover `.tmp` files.
+        let existing = dir.path().join("existing.toml");
+        std::fs::write(&existing, "# old config\n")?;
+        #[cfg(unix)]
+        let old_ino = {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o644))?;
+            std::fs::metadata(&existing)?.ino()
+        };
+
+        let mut reader2 = &input[..];
+        let mut output2 = Vec::new();
+        let cfg2 = run_wizard(&mut reader2, &mut output2, Some(existing.clone()))?;
+        assert_eq!(cfg2.callsign.as_deref(), Some("F4SEC"));
+        let written = std::fs::read_to_string(&existing)?;
+        assert!(written.contains("callsign = \"F4SEC\""));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let new_meta = std::fs::metadata(&existing)?;
+            let new_mode = new_meta.permissions().mode() & 0o777;
+            assert_eq!(
+                new_mode, 0o600,
+                "overwritten wizard config file must have 0600 mode, got {new_mode:04o}"
+            );
+            assert_ne!(
+                new_meta.ino(),
+                old_ino,
+                "config write must atomically replace the inode via rename"
+            );
+        }
+
+        let leftover_tmps: Vec<_> = std::fs::read_dir(dir.path())?
+            .collect::<std::io::Result<Vec<_>>>()?
+            .into_iter()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "no leftover .tmp files should remain after atomic config write"
+        );
+
+        Ok(())
     }
 }
