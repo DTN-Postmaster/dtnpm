@@ -95,11 +95,38 @@ duration = "1m"
 #[tokio::test]
 async fn test_issue4_tcpcl_disable_enable_no_shutdown_error_and_no_dial_flood() {
     use dtnpm_core::backoff::BackoffConfig;
-    use dtnpm_core::coordinator::endpoint::TcpclContactEndpoint;
+    use dtnpm_core::coordinator::endpoint::{ContactExecutionEndpoint, TcpclContactEndpoint};
     use dtnpm_core::coordinator::{ContactCoordinator, ContactSchedule, ContactTarget};
+    use hardy_bpv7::eid::NodeId;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
     use tokio::net::TcpListener;
+
+    struct CountingEndpoint {
+        inner: TcpclContactEndpoint,
+        attempts: Arc<AtomicUsize>,
+    }
+
+    #[hardy_bpa::async_trait]
+    impl ContactExecutionEndpoint for CountingEndpoint {
+        async fn start_contact(
+            &self,
+            callsign: &str,
+            node_id: Option<&NodeId>,
+        ) -> Result<(), String> {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            self.inner.start_contact(callsign, node_id).await
+        }
+
+        async fn end_contact(&self, callsign: &str) -> Result<(), String> {
+            self.inner.end_contact(callsign).await
+        }
+
+        async fn is_active(&self) -> bool {
+            self.inner.is_active().await
+        }
+    }
 
     // Bind and drop an ephemeral listener to get a guaranteed-unreachable local port.
     let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -134,7 +161,23 @@ peers = ["{unreachable_addr}"]
 
     // Start the server via RunningHamServer so shutdown is deterministic.
     let running = common::RunningHamServer::spawn(server);
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if mgr
+            .list_clas_overview()
+            .await
+            .clas
+            .iter()
+            .any(|c| c.name == "tcpcl-rf")
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for tcpcl-rf registration"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 
     // 1. KE9BPC scenario: disable -> enable -> manual connect / open_window.
     mgr.disable_cla("tcpcl-rf").await.unwrap();
@@ -161,7 +204,11 @@ peers = ["{unreachable_addr}"]
 
     // 2. VA3NB scenario: scheduled window against unreachable peer uses backoff (no dial flood).
     let now = time::OffsetDateTime::now_utc();
-    let endpoint = Arc::new(TcpclContactEndpoint::new(mgr.clone(), unreachable_addr));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let endpoint = Arc::new(CountingEndpoint {
+        inner: TcpclContactEndpoint::new(mgr.clone(), unreachable_addr),
+        attempts: attempts.clone(),
+    });
     let target = ContactTarget {
         callsign: unreachable_addr.to_string(),
         node_id: None,
@@ -181,7 +228,15 @@ peers = ["{unreachable_addr}"]
     let coord_handle = coord.spawn(coord_cancel.clone());
     tokio::time::sleep(Duration::from_millis(300)).await;
     coord_cancel.cancel();
-    let _ = coord_handle.await;
+    coord_handle
+        .await
+        .expect("contact coordinator task must exit cleanly without panicking");
+
+    let dial_count = attempts.load(Ordering::SeqCst);
+    assert!(
+        (1..=4).contains(&dial_count),
+        "expected backed-off dial attempts in 1..=4 during 220ms window, got {dial_count}"
+    );
 
     running.shutdown().await;
 }
