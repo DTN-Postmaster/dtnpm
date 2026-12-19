@@ -1,7 +1,7 @@
 # ADR 20: BPSec BIB Authentication, Directional Keystore & In-Browser Key Management
 
 ## Status
-Accepted
+Accepted (Amended — P2-01 fail-closed `VerifyPolicy::Strict`)
 
 ## Context
 Amateur radio DTN networks (BPv7 - RFC 9171) operate over untrusted, open radio frequency links. In accordance with ITU Radio Regulations Article 25 and national amateur radio licensing rules:
@@ -28,9 +28,11 @@ EID patterns support both `dtn://` and `ipn:` schemes with wildcard `*`. When mu
 5. **Global Wildcard:** `*`
 
 ### 3. Verification Policy & Visual Trust Badges
+> **Amended (P2-01 Reconciliation):** `VerifyPolicy::Strict` enforces fail-closed `AuthStatus::Valid`-only verification across all participating DTN services (`chat`, `files`, `senml`, `atlas`, `ansrvr`) and CLI utilities, aligning this ADR with module ADRs and `dtnpm-core`.
+
 - **Global Policy (`VerifyPolicy`):**
-  - `Warn` (Default): Accept and store bundles regardless of verification outcome, attaching explicit visual trust badges.
-  - `Strict`: Immediately reject and drop bundles carrying invalid signatures (`AuthStatus::Invalid`) at ingestion. Unsigned bundles (`Unsigned`) and bundles signed by a peer without a configured inbound key (`MissingKey`) are accepted.
+  - `Warn` (Default): Accept and store bundles regardless of verification outcome, logging warnings for unverified bundles and attaching explicit visual trust badges. Use `Warn` to accept unsigned or unkeyed bundles with warnings.
+  - `Strict`: Fail-closed `AuthStatus::Valid`-only enforcement. Only bundles with a verified `AuthStatus::Valid` BPSec BIB signature are accepted; bundles with `AuthStatus::Invalid`, `AuthStatus::MissingKey`, or `AuthStatus::Unsigned` status are immediately rejected and dropped at ingestion.
   - `Ignore`: Short-circuit and skip cryptographic verification.
 - **Visual Trust Badges across Chat, Files, and Bundles:**
   - 🛡️ **Valid / Authenticated (Green):** Valid HMAC-SHA256 signature matching the sender key and covering payload block `#1`.

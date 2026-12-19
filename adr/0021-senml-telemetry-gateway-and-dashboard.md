@@ -23,7 +23,7 @@ We introduce a complete, high-performance SenML telemetry subsystem in `dtn-hdy-
   - `unit = u || bu || ""`
   - `timestamp_ms = round(((bt || 0) + (t || 0)) * 1000)`. If relative ($t \le 2^{28}$), anchored to the bundle `creation_timestamp`.
   - Values extracted into `value REAL` (numeric) or `str_value TEXT` (strings `vs`, booleans `vb`, or raw data `vd`).
-- **Cryptographic Security:** Integrates with `DirectionalKeyStore` to verify BPSec BIB HMAC signatures on incoming telemetry bundles, dropping invalid bundles when `VerifyPolicy::Strict` is enabled.
+- **Cryptographic Security:** Integrates with `DirectionalKeyStore` to verify BPSec BIB HMAC signatures on incoming telemetry bundles. Per [ADR 20 §3](0020-bpsec-bib-authentication-and-keystore.md) (P2-01 reconciliation), `VerifyPolicy::Strict` enforces fail-closed `AuthStatus::Valid`-only ingestion (dropping `Invalid`, `MissingKey`, and `Unsigned` bundles), `VerifyPolicy::Warn` accepts unverified bundles with warnings, and `VerifyPolicy::Ignore` skips verification.
 - **Idempotence:** Duplicate or out-of-order bundles are safely merged via SQLite `ON CONFLICT REPLACE`.
 
 ### 2. Dedicated SQLite Database (`senml.db`)
