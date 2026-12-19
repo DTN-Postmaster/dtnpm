@@ -12,11 +12,15 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # Canonical list of all 11 [[bin]] targets declared in dtnpm/Cargo.toml (ADR 0017).
+  RELEASE_BINS: "dtnpm dtnatlas dtnbib dtnfiles dtnforward dtnping dtnprint dtnquery dtnsend dtntrigger hdy-stats"
 
 jobs:
   build-web:
     name: Build Embedded Preact WebUI
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
     steps:
       - name: Checkout dtnpm-web-core
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -47,6 +51,23 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: dtn-postmaster/dtnpm
+      - name: Determine release version
+        id: meta
+        working-directory: dtn-postmaster/dtnpm
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="$(python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))["package"]["version"])')"
+          fi
+          if ! [[ "$VERSION" =~ ^[0-9A-Za-z][0-9A-Za-z._-]*$ ]] || [[ "$VERSION" == *..* ]]; then
+            echo "ERROR: Invalid release version '$VERSION'" >&2
+            exit 1
+          fi
+          echo "Resolved release version: $VERSION"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: "12"
@@ -75,12 +96,12 @@ jobs:
         include:
           - name: linux-x86_64
             os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            use_zigbuild: false
+            target: x86_64-unknown-linux-musl
+            use_zigbuild: true
             archive_ext: tar.gz
           - name: linux-aarch64
             os: ubuntu-latest
-            target: aarch64-unknown-linux-gnu
+            target: aarch64-unknown-linux-musl
             use_zigbuild: true
             archive_ext: tar.gz
           - name: windows-x86_64
@@ -197,7 +218,7 @@ jobs:
         shell: pwsh
         run: Add-Content -Path $env:GITHUB_PATH -Value "$HOME\.local\protoc\bin"
 
-      - name: Install cargo-zigbuild and zig
+      - name: Install cargo-zigbuild
         if: matrix.use_zigbuild
         uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2
         env:
@@ -206,38 +227,101 @@ jobs:
           tool: cargo-zigbuild
       - name: Install zig (for cargo-zigbuild)
         if: matrix.use_zigbuild
+        shell: bash
         run: |
+          set -euo pipefail
           python3 -m pip install --user --break-system-packages ziglang
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Verify C/CMake build tools (Linux musl)
+        if: matrix.use_zigbuild
+        shell: bash
+        run: |
+          set -euo pipefail
+          # aws-lc-sys builds C/asm via CcBuilder (using cargo-zigbuild's zig cc musl sysroot)
+          # with CMake as fallback; bundled rusqlite (libsqlite3-sys) compiles via cc-rs + zig cc.
+          if ! command -v cmake >/dev/null 2>&1 || ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends cmake clang
+          fi
+          zig version
+          cmake --version
+          clang --version
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: dtn-postmaster/dtnpm
+          key: ${{ matrix.target }}
 
-      - name: Build binaries (Linux native)
-        if: matrix.name == 'linux-x86_64'
-        working-directory: dtn-postmaster/dtnpm
-        run: cargo build --release --target ${{ matrix.target }}
-
-      - name: Build binaries (Linux zigbuild)
+      - name: Build binaries (Linux musl via cargo-zigbuild)
         if: matrix.use_zigbuild
         working-directory: dtn-postmaster/dtnpm
-        run: cargo zigbuild --release --target ${{ matrix.target }}
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+          # Force aws-lc-sys CcBuilder + static archive so C/asm sources (aws-lc, s2n-bignum,
+          # jitterentropy) and bundled SQLite (rusqlite/libsqlite3-sys) compile uniformly through
+          # cargo-zigbuild's zig cc musl sysroot without falling back to host glibc CMake.
+          AWS_LC_SYS_CMAKE_BUILDER: "0"
+          AWS_LC_SYS_STATIC: "1"
+          MATRIX_TARGET: ${{ matrix.target }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo zigbuild --release --target "$MATRIX_TARGET"
 
-      - name: Build binaries (Windows)
+      - name: Verify static linking (Linux musl)
+        if: matrix.use_zigbuild
+        working-directory: dtn-postmaster/dtnpm
+        env:
+          MATRIX_TARGET: ${{ matrix.target }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          read -r -a BINS <<< "$RELEASE_BINS"
+          for bin in "${BINS[@]}"; do
+            BIN_PATH="target/${MATRIX_TARGET}/release/${bin}"
+            test -x "$BIN_PATH"
+            file "$BIN_PATH"
+            if LC_ALL=C readelf -d "$BIN_PATH" 2>/dev/null | grep -q '(NEEDED)'; then
+              echo "ERROR: ${BIN_PATH} links against dynamic shared libraries (expected static musl):" >&2
+              LC_ALL=C readelf -d "$BIN_PATH" | grep '(NEEDED)' >&2
+              exit 1
+            fi
+            if LC_ALL=C readelf -l "$BIN_PATH" | grep -qE '^[[:space:]]*INTERP[[:space:]]'; then
+              echo "ERROR: ${BIN_PATH} has a dynamic PT_INTERP loader (expected static musl):" >&2
+              LC_ALL=C readelf -l "$BIN_PATH" | grep -E '^[[:space:]]*INTERP[[:space:]]' >&2
+              exit 1
+            fi
+          done
+
+      - name: Build binaries (Windows MSVC +crt-static)
         if: matrix.name == 'windows-x86_64'
         working-directory: dtn-postmaster/dtnpm
-        run: cargo build --release --target ${{ matrix.target }}
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+          AWS_LC_SYS_STATIC: "1"
+          MATRIX_TARGET: ${{ matrix.target }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --release --target $env:MATRIX_TARGET
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build binaries (macOS universal)
         if: matrix.name == 'macos-universal'
         working-directory: dtn-postmaster/dtnpm
+        shell: bash
         run: |
+          set -euo pipefail
           cargo build --release --target x86_64-apple-darwin
           cargo build --release --target aarch64-apple-darwin
           mkdir -p target/universal-apple-darwin/release
-          for bin in dtnpm dtnbib dtnfiles dtnforward dtnping dtnprint dtnquery dtnsend dtntrigger hdy-stats; do
-            lipo -create target/x86_64-apple-darwin/release/$bin target/aarch64-apple-darwin/release/$bin -output target/universal-apple-darwin/release/$bin
+          read -r -a BINS <<< "$RELEASE_BINS"
+          for bin in "${BINS[@]}"; do
+            lipo -create \
+              "target/x86_64-apple-darwin/release/$bin" \
+              "target/aarch64-apple-darwin/release/$bin" \
+              -output "target/universal-apple-darwin/release/$bin"
           done
 
       - name: Download built WebUI bundle
@@ -249,38 +333,71 @@ jobs:
       - name: Package archive (Unix)
         if: matrix.archive_ext == 'tar.gz'
         working-directory: dtn-postmaster/dtnpm
+        env:
+          RELEASE_VERSION: ${{ needs.build-web.outputs.version }}
+          MATRIX_NAME: ${{ matrix.name }}
+          MATRIX_TARGET: ${{ matrix.target }}
+        shell: bash
         run: |
-          PKG_DIR="dtnpm-${{ matrix.name }}"
-          mkdir -p "$PKG_DIR/web" "$PKG_DIR/docs"
-          for bin in dtnpm dtnbib dtnfiles dtnforward dtnping dtnprint dtnquery dtnsend dtntrigger hdy-stats; do
-            cp "target/${{ matrix.target }}/release/$bin" "$PKG_DIR/"
+          set -euo pipefail
+          PKG_DIR="dtnpm-${RELEASE_VERSION}-${MATRIX_NAME}"
+          ARCHIVE="${PKG_DIR}.tar.gz"
+          rm -rf "$PKG_DIR" "$ARCHIVE" "${ARCHIVE}.sha256"
+          mkdir -p "$PKG_DIR/bin" "$PKG_DIR/web" "$PKG_DIR/docs"
+          read -r -a BINS <<< "$RELEASE_BINS"
+          for bin in "${BINS[@]}"; do
+            cp "target/${MATRIX_TARGET}/release/${bin}" "$PKG_DIR/bin/"
           done
-          cp config.example.yaml config.example.toml dtnpm.service dtn-hdy-ham.service README.md CHANGELOG.md LICENSE.md SECURITY.md "$PKG_DIR/"
+          cp QUICKSTART.md config.example.yaml config.example.toml dtnpm.service dtn-hdy-ham.service README.md CHANGELOG.md LICENSE.md SECURITY.md "$PKG_DIR/"
           cp docs/cla-mercury-arq.md docs/cla-mercury-broadcast-ltp-kiss.md "$PKG_DIR/docs/"
           cp -r examples "$PKG_DIR/"
           cp -r web/dist "$PKG_DIR/web/"
-          tar czf "${PKG_DIR}.tar.gz" "$PKG_DIR"
+          tar czf "$ARCHIVE" "$PKG_DIR"
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$ARCHIVE" > "${ARCHIVE}.sha256"
+          else
+            shasum -a 256 "$ARCHIVE" > "${ARCHIVE}.sha256"
+          fi
+          cat "${ARCHIVE}.sha256"
 
       - name: Package archive (Windows)
         if: matrix.archive_ext == 'zip'
         working-directory: dtn-postmaster/dtnpm
+        env:
+          RELEASE_VERSION: ${{ needs.build-web.outputs.version }}
+          MATRIX_NAME: ${{ matrix.name }}
+          MATRIX_TARGET: ${{ matrix.target }}
         shell: pwsh
         run: |
-          $pkgDir = "dtnpm-${{ matrix.name }}"
-          New-Item -ItemType Directory -Force -Path $pkgDir, "$pkgDir/docs" | Out-Null
-          foreach ($bin in @("dtnpm.exe", "dtnbib.exe", "dtnfiles.exe", "dtnforward.exe", "dtnping.exe", "dtnprint.exe", "dtnquery.exe", "dtnsend.exe", "dtntrigger.exe", "hdy-stats.exe")) {
-            Copy-Item "target/${{ matrix.target }}/release/$bin" "$pkgDir/"
+          $ErrorActionPreference = 'Stop'
+          $pkgDir = "dtnpm-$env:RELEASE_VERSION-$env:MATRIX_NAME"
+          $archive = "${pkgDir}.zip"
+          if (Test-Path $pkgDir) { Remove-Item -Recurse -Force $pkgDir }
+          if (Test-Path $archive) { Remove-Item -Force $archive }
+          if (Test-Path "${archive}.sha256") { Remove-Item -Force "${archive}.sha256" }
+          New-Item -ItemType Directory -Force -Path $pkgDir, "$pkgDir/bin", "$pkgDir/docs", "$pkgDir/web" | Out-Null
+          foreach ($bin in ($env:RELEASE_BINS.Trim() -split '\s+')) {
+            Copy-Item "target/$env:MATRIX_TARGET/release/$bin.exe" "$pkgDir/bin/"
           }
-          Copy-Item config.example.yaml, config.example.toml, README.md, CHANGELOG.md, LICENSE.md, SECURITY.md "$pkgDir/"
+          Copy-Item QUICKSTART.md, config.example.yaml, config.example.toml, README.md, CHANGELOG.md, LICENSE.md, SECURITY.md "$pkgDir/"
           Copy-Item docs/cla-mercury-arq.md, docs/cla-mercury-broadcast-ltp-kiss.md "$pkgDir/docs/"
           Copy-Item -Recurse examples "$pkgDir/examples"
-          Copy-Item -Recurse web "$pkgDir/web"
-          Compress-Archive -Path $pkgDir -DestinationPath "${pkgDir}.zip" -Force
+          Copy-Item -Recurse web/dist "$pkgDir/web/dist"
+          Compress-Archive -Path $pkgDir -DestinationPath $archive -Force
+          $hash = (Get-FileHash -Path $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          $checksumPath = Join-Path (Get-Location).ProviderPath "${archive}.sha256"
+          [System.IO.File]::WriteAllText($checksumPath, "$hash  $archive`n", $utf8NoBom)
+          Get-Content $checksumPath
 
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: Upload release archive and checksum
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-${{ matrix.name }}
-          path: dtn-postmaster/dtnpm/dtnpm-${{ matrix.name }}.${{ matrix.archive_ext }}
+          if-no-files-found: error
+          path: |
+            dtn-postmaster/dtnpm/dtnpm-${{ needs.build-web.outputs.version }}-${{ matrix.name }}.${{ matrix.archive_ext }}
+            dtn-postmaster/dtnpm/dtnpm-${{ needs.build-web.outputs.version }}-${{ matrix.name }}.${{ matrix.archive_ext }}.sha256
 
   sbom:
     name: Generate Release CycloneDX SBOM
@@ -372,21 +489,30 @@ jobs:
           pattern: release-*
           path: artifacts
           merge-multiple: true
-      - name: Generate SHA256SUMS
+      - name: Verify per-archive checksums and generate SHA256SUMS
         working-directory: artifacts
-        run: sha256sum *.tar.gz *.zip *.json > SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha256sum -c -- *.sha256
+          LC_ALL=C sha256sum -- *.tar.gz *.zip *.json > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          cat SHA256SUMS
       - name: Publish Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG_NAME: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        shell: bash
         run: |
-          PRERELEASE_FLAG=""
+          set -euo pipefail
+          GH_ARGS=(
+            release create "$TAG_NAME"
+            --repo "$REPO"
+            --title "$TAG_NAME"
+            --generate-notes
+          )
           if [[ "$TAG_NAME" == *-* ]]; then
-            PRERELEASE_FLAG="--prerelease"
+            GH_ARGS+=(--prerelease)
           fi
-          gh release create "$TAG_NAME" \
-            --repo "${{ github.repository }}" \
-            --title "$TAG_NAME" \
-            --generate-notes \
-            $PRERELEASE_FLAG \
-            artifacts/*
+          gh "${GH_ARGS[@]}" artifacts/*

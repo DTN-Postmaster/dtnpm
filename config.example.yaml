@@ -52,7 +52,7 @@ grpc:
 # -------------------------
 web:
   # Listening socket for browser access (Interactive Chat, Files, Diagnostics)
-  address: "127.0.0.1:8080"
+  address: "127.0.0.1:8088"
   # Directory containing precompiled web assets (embedded by default in releases)
   # static-dir: "web/dist"
 
