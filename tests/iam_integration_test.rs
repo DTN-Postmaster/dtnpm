@@ -158,6 +158,7 @@ async fn test_ham_server_grpc_gateway_and_uds_registration() {
             address: format!("127.0.0.1:{grpc_port}").parse().unwrap(),
             auth: GrpcAuthConfig {
                 enabled: true,
+                allow_unauthenticated_non_loopback: false,
                 socket_path: Some(sock_path.clone()),
                 socket_group: None,
                 socket_mode: "0600".to_string(),
@@ -249,4 +250,165 @@ async fn test_ham_server_grpc_gateway_and_uds_registration() {
     assert!(!node_ids_uds.is_empty());
 
     server_task.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_grpc_default_auth_enabled_and_non_loopback_guard() {
+    // 1. Non-loopback unauthenticated gRPC is rejected fail-closed without explicit opt-in.
+    let cfg_reject = HamConfig {
+        callsign: Some("F4GRD".to_string()),
+        node_id: "dtn://f4grd/".to_string(),
+        storage: dtnpm_core::config::StorageConfig {
+            in_memory: true,
+            ..Default::default()
+        },
+        grpc: dtnpm_core::config::GrpcConfig {
+            enabled: true,
+            address: "0.0.0.0:0".parse().unwrap(),
+            auth: GrpcAuthConfig {
+                enabled: false,
+                allow_unauthenticated_non_loopback: false,
+                ..Default::default()
+            },
+        },
+        ..Default::default()
+    };
+    let err = match HamServer::new(cfg_reject).await {
+        Ok(_) => panic!("non-loopback unauthenticated gRPC must be rejected without opt-in"),
+        Err(e) => e,
+    };
+    assert!(
+        err.to_string().contains("non-loopback"),
+        "unexpected error: {err}"
+    );
+
+    // 2. Explicit opt-in allows constructing HamServer with non-loopback unauthenticated gRPC.
+    let cfg_opt_in = HamConfig {
+        callsign: Some("F4OPT".to_string()),
+        node_id: "dtn://f4opt/".to_string(),
+        storage: dtnpm_core::config::StorageConfig {
+            in_memory: true,
+            ..Default::default()
+        },
+        grpc: dtnpm_core::config::GrpcConfig {
+            enabled: true,
+            address: "0.0.0.0:0".parse().unwrap(),
+            auth: GrpcAuthConfig {
+                enabled: false,
+                allow_unauthenticated_non_loopback: true,
+                ..Default::default()
+            },
+        },
+        ..Default::default()
+    };
+    let server_opt_in = HamServer::new(cfg_opt_in)
+        .await
+        .expect("explicit opt-in must allow non-loopback unauthenticated gRPC");
+    server_opt_in.shutdown().await;
+
+    // 3. Default GrpcConfig has auth enabled and rejects unauthenticated TCP registrations.
+    let grpc_port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let cfg_default_auth = HamConfig {
+        callsign: Some("F4DEF".to_string()),
+        node_id: "dtn://f4def/".to_string(),
+        storage: dtnpm_core::config::StorageConfig {
+            in_memory: true,
+            ..Default::default()
+        },
+        grpc: dtnpm_core::config::GrpcConfig {
+            enabled: true,
+            address: format!("127.0.0.1:{grpc_port}").parse().unwrap(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert!(cfg_default_auth.grpc.auth.enabled);
+    let server = HamServer::new(cfg_default_auth).await.unwrap();
+    let server_task = common::RunningHamServer::spawn(server);
+    for _ in 0..50 {
+        if tokio::net::TcpStream::connect(("127.0.0.1", grpc_port))
+            .await
+            .is_ok()
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let endpoint = format!("http://127.0.0.1:{grpc_port}");
+    let (unauth_bpa, _g) = dtnpm_core::create_remote_bpa(&endpoint, None, None).unwrap();
+    let res = unauth_bpa
+        .register_cla(
+            "unauth-default".to_string(),
+            Arc::new(NoopSenderCla::default()),
+            None,
+            ClaInit::default(),
+        )
+        .await;
+    assert!(
+        res.is_err(),
+        "default GrpcConfig must reject unauthenticated TCP register_cla"
+    );
+    server_task.shutdown().await;
+
+    // 4. UDS-only mode ([grpc].enabled = false + socket_path set with default grpc.auth.enabled = true)
+    //    must NOT bind the TCP port while serving UDS registrations cleanly.
+    #[cfg(unix)]
+    {
+        let dir = tempdir().unwrap();
+        let sock_path = dir.path().join("uds-only.sock");
+        let unused_tcp_port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let cfg_uds_only = HamConfig {
+            callsign: Some("F4UDS".to_string()),
+            node_id: "dtn://f4uds/".to_string(),
+            storage: dtnpm_core::config::StorageConfig {
+                in_memory: true,
+                ..Default::default()
+            },
+            grpc: dtnpm_core::config::GrpcConfig {
+                enabled: false,
+                address: format!("127.0.0.1:{unused_tcp_port}").parse().unwrap(),
+                auth: GrpcAuthConfig {
+                    socket_path: Some(sock_path.clone()),
+                    ..Default::default()
+                },
+            },
+            ..Default::default()
+        };
+        assert!(cfg_uds_only.grpc.auth.enabled);
+        let uds_server = HamServer::new(cfg_uds_only).await.unwrap();
+        let uds_task = common::RunningHamServer::spawn(uds_server);
+        for _ in 0..50 {
+            if sock_path.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(sock_path.exists(), "UDS socket must exist in UDS-only mode");
+        assert!(
+            tokio::net::TcpStream::connect(("127.0.0.1", unused_tcp_port))
+                .await
+                .is_err(),
+            "TCP gRPC port must NOT be bound when [grpc].enabled = false"
+        );
+        let sock_str = sock_path.to_str().unwrap();
+        let (uds_bpa, _g_uds) =
+            dtnpm_core::create_remote_bpa("http://127.0.0.1:50051", None, Some(sock_str)).unwrap();
+        let node_ids = uds_bpa
+            .register_cla(
+                "uds-only-cla".to_string(),
+                Arc::new(NoopSenderCla::default()),
+                None,
+                ClaInit::default(),
+            )
+            .await
+            .expect("UDS registration must succeed in UDS-only mode");
+        assert!(!node_ids.is_empty());
+        uds_task.shutdown().await;
+    }
 }

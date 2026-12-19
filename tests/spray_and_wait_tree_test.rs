@@ -11,7 +11,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Command as AsyncCommand;
 
 use dtnpm::config::cla::{ClaConfig, ClaType, Tcpclv4HamConfig};
-use dtnpm::config::{GrpcConfig, HamConfig, RegoRoutingYamlConfig, StorageConfig};
+use dtnpm::config::{GrpcAuthConfig, GrpcConfig, HamConfig, RegoRoutingYamlConfig, StorageConfig};
 use dtnpm::server::HamServer;
 
 fn alloc_port() -> u16 {
@@ -39,7 +39,10 @@ fn make_node_config(
             Some(p) => GrpcConfig {
                 enabled: true,
                 address: format!("127.0.0.1:{p}").parse().expect("grpc addr"),
-                ..Default::default()
+                auth: GrpcAuthConfig {
+                    enabled: false,
+                    ..Default::default()
+                },
             },
             None => GrpcConfig {
                 enabled: false,

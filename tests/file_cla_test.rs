@@ -512,6 +512,8 @@ storage:
 grpc:
   enabled: true
   address: "127.0.0.1:{grpc_a}"
+  auth:
+    enabled: false
 clas:
   - name: "file-link-statb"
     type: "file-cla"
@@ -531,6 +533,8 @@ storage:
 grpc:
   enabled: true
   address: "127.0.0.1:{grpc_b}"
+  auth:
+    enabled: false
 clas:
   - name: "file-link-stata"
     type: "file-cla"

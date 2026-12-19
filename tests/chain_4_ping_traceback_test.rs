@@ -8,7 +8,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use dtnpm::config::cla::{ClaConfig, ClaType, Tcpclv4HamConfig};
-use dtnpm::config::{GrpcConfig, HamConfig, StorageConfig, WebConfig};
+use dtnpm::config::{GrpcAuthConfig, GrpcConfig, HamConfig, StorageConfig, WebConfig};
 use dtnpm::server::HamServer;
 
 fn alloc_port() -> u16 {
@@ -37,7 +37,10 @@ fn make_route_free_chain_node(
         grpc: GrpcConfig {
             enabled: true,
             address: format!("127.0.0.1:{grpc_port}").parse().expect("grpc addr"),
-            ..Default::default()
+            auth: GrpcAuthConfig {
+                enabled: false,
+                ..Default::default()
+            },
         },
         web: Some(WebConfig {
             address: format!("127.0.0.1:{web_port}").parse().expect("web addr"),

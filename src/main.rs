@@ -160,9 +160,11 @@ storage:
   in-memory: false
 
 # Local gRPC endpoint for CLI tools (dtnsend, dtnprint, dtnping, etc.)
+# Note: [grpc.auth].enabled defaults to true (fail-closed). Set grpc.auth.enabled: false
+# explicitly on loopback for unauthenticated local development.
 grpc:
   enabled: true
-  address: "[::]:50051"
+  address: "127.0.0.1:50051"
 
 # Convergence Layer Adapters
 clas:
@@ -225,9 +227,19 @@ rfc9171-validity:
 "#;
 
 #[cfg(feature = "web-core")]
+fn apply_remote_webui_auth_default(config: &mut HamConfig) {
+    if config.auth.apply_remote_webui_default() {
+        info!(
+            "Remote WebUI profile defaulting to [auth].mode = \"local\" \
+             (set [auth].mode explicitly in configuration to override)"
+        );
+    }
+}
+
+#[cfg(feature = "web-core")]
 #[allow(clippy::vec_init_then_push)]
 async fn run_remote_webui(
-    config: HamConfig,
+    mut config: HamConfig,
     grpc_url: String,
     token: Option<String>,
     socket: Option<String>,
@@ -241,6 +253,8 @@ async fn run_remote_webui(
     };
     use hardy_bpa::{bpa::BpaRegistration, cla::ClaInit};
     use std::sync::Arc;
+
+    apply_remote_webui_auth_default(&mut config);
 
     let listen_addr = config
         .web
@@ -614,4 +628,42 @@ fn handle_check_config_command(
         );
     }
     Ok(())
+}
+
+#[cfg(all(test, feature = "web-core"))]
+mod tests {
+    use super::*;
+    use dtnpm_core::config::AuthMode;
+
+    #[test]
+    fn test_remote_webui_defaults_to_local_auth_unless_explicitly_configured() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let no_auth_path = dir.path().join("no_auth.toml");
+        std::fs::write(&no_auth_path, "callsign = \"F4REM\"\n").unwrap();
+        let mut cfg = HamConfig::load(Some(&no_auth_path)).unwrap();
+        assert_eq!(cfg.auth.mode, AuthMode::None);
+        apply_remote_webui_auth_default(&mut cfg);
+        assert_eq!(cfg.auth.mode, AuthMode::Local);
+
+        let explicit_none_path = dir.path().join("explicit_none.toml");
+        std::fs::write(
+            &explicit_none_path,
+            "callsign = \"F4REM\"\n[auth]\nmode = \"none\"\n",
+        )
+        .unwrap();
+        let mut cfg_none = HamConfig::load(Some(&explicit_none_path)).unwrap();
+        apply_remote_webui_auth_default(&mut cfg_none);
+        assert_eq!(cfg_none.auth.mode, AuthMode::None);
+
+        let explicit_proxy_path = dir.path().join("explicit_proxy.yaml");
+        std::fs::write(
+            &explicit_proxy_path,
+            "callsign: \"F4REM\"\nauth:\n  mode: \"proxy\"\n",
+        )
+        .unwrap();
+        let mut cfg_proxy = HamConfig::load(Some(&explicit_proxy_path)).unwrap();
+        apply_remote_webui_auth_default(&mut cfg_proxy);
+        assert_eq!(cfg_proxy.auth.mode, AuthMode::Proxy);
+    }
 }

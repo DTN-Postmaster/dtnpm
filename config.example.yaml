@@ -41,10 +41,12 @@ application:
     max-storage: "300MB"
 
 # Local gRPC Interface (for CLI utilities: dtnsend, dtnprint, dtntrigger, dtnfiles)
+# Note: grpc.auth.enabled defaults to true (fail-closed). Set grpc.auth.enabled: false
+# explicitly on loopback for unauthenticated local development.
 # ---------------------------------------------------------------------------------
 grpc:
   enabled: true
-  address: "[::]:50051"
+  address: "127.0.0.1:50051"
 
 # Web Dashboard & REST API
 # -------------------------

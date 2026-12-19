@@ -69,7 +69,10 @@ async fn test_active_services_tracking_and_grpc_lifecycle() {
         grpc: dtnpm::config::GrpcConfig {
             enabled: true,
             address: "127.0.0.1:54321".parse().unwrap(),
-            ..Default::default()
+            auth: dtnpm::config::GrpcAuthConfig {
+                enabled: false,
+                ..Default::default()
+            },
         },
         web: Some(dtnpm::config::WebConfig {
             address: "127.0.0.1:8888".parse().unwrap(),
@@ -189,7 +192,10 @@ async fn test_log_buffer_endpoint_and_sse_events() {
         grpc: dtnpm::config::GrpcConfig {
             enabled: true,
             address: "127.0.0.1:54322".parse().unwrap(),
-            ..Default::default()
+            auth: dtnpm::config::GrpcAuthConfig {
+                enabled: false,
+                ..Default::default()
+            },
         },
         web: Some(dtnpm::config::WebConfig {
             address: "127.0.0.1:8889".parse().unwrap(),
@@ -290,7 +296,10 @@ async fn test_dtnsend_cla_outbound_chat_mirrors_into_chat_ui() {
         grpc: dtnpm::config::GrpcConfig {
             enabled: true,
             address: "127.0.0.1:54323".parse().unwrap(),
-            ..Default::default()
+            auth: dtnpm::config::GrpcAuthConfig {
+                enabled: false,
+                ..Default::default()
+            },
         },
         web: Some(dtnpm::config::WebConfig {
             address: "127.0.0.1:8890".parse().unwrap(),

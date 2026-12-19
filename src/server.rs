@@ -67,9 +67,27 @@ pub struct HamServer {
     tasks: TaskPool,
 }
 
+fn validate_grpc_exposure(grpc: &dtnpm_core::config::GrpcConfig) -> anyhow::Result<()> {
+    if grpc.enabled
+        && !grpc.auth.enabled
+        && !grpc.address.ip().is_loopback()
+        && !grpc.auth.allow_unauthenticated_non_loopback
+    {
+        anyhow::bail!(
+            "Refusing to expose unauthenticated gRPC on non-loopback address {} ([grpc.auth].enabled = false). \
+             Keep [grpc.auth].enabled = true, bind a loopback address (e.g. 127.0.0.1:50051 or [::1]:50051), \
+             use a Unix Domain Socket ([grpc.auth].socket-path), or explicitly set \
+             [grpc.auth].allow-unauthenticated-non-loopback = true to opt in.",
+            grpc.address
+        );
+    }
+    Ok(())
+}
+
 impl HamServer {
     /// Constructs a new `HamServer` from the provided configuration.
     pub async fn new(mut config: HamConfig) -> anyhow::Result<Self> {
+        validate_grpc_exposure(&config.grpc)?;
         let tasks = TaskPool::new();
         let cla_manager = ClaManager::new();
         cla_manager
@@ -996,8 +1014,19 @@ impl HamServer {
 
         if let Some(ref grpc_config) = self.grpc_config {
             let auth_cfg = &self.config.grpc.auth;
-            if auth_cfg.enabled || auth_cfg.socket_path.is_some() {
-                let use_ephemeral_internal = auth_cfg.enabled || !self.config.grpc.enabled;
+            if self.config.grpc.enabled
+                && !auth_cfg.enabled
+                && !grpc_config.address.ip().is_loopback()
+            {
+                warn!(
+                    address = %grpc_config.address,
+                    "Exposing unauthenticated gRPC server on non-loopback address because [grpc.auth].allow-unauthenticated-non-loopback = true"
+                );
+            }
+            let mut gateway_auth_cfg = auth_cfg.clone();
+            gateway_auth_cfg.enabled = self.config.grpc.enabled && auth_cfg.enabled;
+            if gateway_auth_cfg.enabled || gateway_auth_cfg.socket_path.is_some() {
+                let use_ephemeral_internal = gateway_auth_cfg.enabled || !self.config.grpc.enabled;
                 let internal_addr = if use_ephemeral_internal {
                     SocketAddr::from(([127, 0, 0, 1], 0))
                 } else {
@@ -1060,7 +1089,7 @@ impl HamServer {
                     dtnpm_core::iam::grpc_guard::GrpcSecurityGateway::start_with_gate(
                         grpc_config.address,
                         upstream_for_gateway,
-                        auth_cfg.clone(),
+                        gateway_auth_cfg.clone(),
                         self.config.callsign.clone(),
                         policy_engine,
                         Some(self.internal_storage.clone()),
@@ -1068,7 +1097,7 @@ impl HamServer {
                         self.tasks.cancel_token().clone(),
                     )
                     .await?;
-                if auth_cfg.enabled {
+                if gateway_auth_cfg.enabled {
                     info!(
                         "gRPC authenticated TCP gateway listening on {}",
                         grpc_config.address
