@@ -1,16 +1,18 @@
 # ADR 20: BPSec BIB Authentication, Directional Keystore & In-Browser Key Management
 
 ## Status
-Accepted (Amended — P2-01 fail-closed `VerifyPolicy::Strict`)
+Accepted (Amended — P2-01 fail-closed `VerifyPolicy::Strict`; P2-04 Hardy-only BPSec algorithm support)
 
 ## Context
 Amateur radio DTN networks (BPv7 - RFC 9171) operate over untrusted, open radio frequency links. In accordance with ITU Radio Regulations Article 25 and national amateur radio licensing rules:
 1. **No Encryption:** Secret ciphers or encrypted payloads (such as BPSec Block Confidentiality Blocks / BCB, RFC 9172) are strictly prohibited on amateur radio bands. Transmissions must remain transparent and readable in cleartext.
-2. **Sender Authentication & Integrity:** To prevent spoofing, unauthorized relay abuse, malicious bundle tampering, or bogus service commands, RFC 9103 and RFC 9172 provide **Block Integrity Blocks (BIB)** using symmetric HMAC-SHA256 authentication.
+2. **Sender Authentication & Integrity:** To prevent spoofing, unauthorized relay abuse, malicious bundle tampering, or bogus service commands, RFC 9172 and RFC 9173 provide **Block Integrity Blocks (BIB)** using symmetric HMAC-SHA256 authentication.
 3. **Parity with `dtn-android-messenger`:** The companion native mobile application `dtn-android-messenger` displays visual integrity trust badges on received chat messages, files, and bundles (🛡️ Authenticated, ⚠️ Invalid Signature, 🔑 Missing Key, ❓ Unsigned).
 4. **Directional & Per-Service Keying:** In real-world radio networks, keys must not be conflated between transmission directions ($A \rightarrow B \neq B \rightarrow A$). Moreover, operators need the ability to assign a global fallback key as well as granular keys targeting specific services (e.g. `dtn://*/chat`, `dtn://f5kuv/*`, `dtn://f5kuv/serviceb`, `ipn:0.1.*`).
 
 ## Decision
+
+> **Amended (P2-04 — Hardy-Only BPSec Algorithm Scope):** DTN Postmaster currently supports only the BPSec algorithms supported by upstream Hardy (`hardy-bpv7`) — specifically RFC 9172 / RFC 9173 symmetric **HMAC-SHA256 BIB** (`HMAC_SHA2` Context ID 1, `HS256`). Other BPSec algorithms — including asymmetric BIB (e.g., Ed25519) and BCB confidentiality (e.g., X25519 + AES-256-GCM) — are not yet supported. See [`dtnpm-core` ADR 0003](https://github.com/DTN-Postmaster/dtnpm-core/blob/main/adr/0003-bpsec-ed25519-and-x25519-aes256gcm.md) for the core `dtnpm-core` keystore architecture (`src/security/keystore.rs`) and [ADR 7](0007-bpsec-security-integration.md) for CLI verification (`dtnpm-core/src/cli_security.rs`).
 
 We introduce a comprehensive, direction-separated BPSec BIB authentication framework and in-browser Keystore for `dtn-hdy-ham`:
 
@@ -59,3 +61,4 @@ EID patterns support both `dtn://` and `ipn:` schemes with wildcard `*`. When mu
 
 ### Negative
 - Computing HMAC-SHA256 over large file bundles introduces a minor CPU overhead during ingestion, mitigated by streaming hashing and efficient in-memory buffers.
+- Because DTN Postmaster currently supports only the BPSec algorithms supported by upstream Hardy (`hardy-bpv7`, RFC 9172/9173 HMAC-SHA256 BIB), operators must manage shared symmetric keys per `(direction, pattern)` until upstream Hardy adds additional algorithms (such as asymmetric BIB or BCB confidentiality).

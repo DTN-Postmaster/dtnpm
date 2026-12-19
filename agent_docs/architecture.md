@@ -50,7 +50,7 @@ graph TD
 
 ### 3. Sender (`dtnsend`)
 - Dynamically registers an ephemeral CLA with the BPA to inject bundles without source address restrictions.
-- Supports BPSec signing (HMAC-SHA256 or Ed25519) and offline simulation mode (`-D / --dry-run`).
+- Supports BPSec BIB signing (RFC 9172 / RFC 9173 symmetric HMAC-SHA256 only, matching upstream `hardy-bpv7` support; asymmetric BIB such as Ed25519 and BCB confidentiality such as X25519 + AES-256-GCM are not yet supported) and offline simulation mode (`-D / --dry-run`).
 
 ### 4. Storage Query Tool (`dtnquery`)
 - Accesses SQLite (`metadata.db`) or PostgreSQL metadata directly offline.
