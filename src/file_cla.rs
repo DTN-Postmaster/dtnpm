@@ -294,12 +294,95 @@ pub fn parse_file_cla_config(cla_config: &ClaConfig) -> anyhow::Result<ParsedFil
     })
 }
 
+struct ValidatedFileClaPaths {
+    outbox: Option<PathBuf>,
+    peers: HashMap<NodeId, PathBuf>,
+    inboxes: Vec<PathBuf>,
+}
+
+/// Validated `file-cla` configuration and BPA initialization metadata ready for
+/// dormant or active registration inside [`crate::cla_runtime::ManagedFileCla`].
+pub(crate) struct PreparedFileCla {
+    pub(crate) hardy_cfg: hardy_file_cla::Config,
+    pub(crate) prebuilt: Option<Arc<hardy_file_cla::Cla>>,
+    pub(crate) init: ClaInit,
+    pub(crate) allow_permissive_spool: bool,
+}
+
+/// Ensures configured `file-cla` spool directories exist with `0700` permissions on Unix,
+/// enforces ADR 0023 fail-closed permission checks (`mode & 0o077 == 0` unless explicitly
+/// opted in via `allow_permissive_spool`), and constructs a fresh [`hardy_file_cla::Cla`].
+///
+/// Rolls back any directories created by this call if validation or engine construction fails.
+pub(crate) fn build_file_cla_engine(
+    cla_name: &str,
+    hardy_cfg: &hardy_file_cla::Config,
+    #[cfg_attr(not(unix), allow(unused_variables))] allow_permissive: bool,
+) -> anyhow::Result<Arc<hardy_file_cla::Cla>> {
+    let mut created_dirs = Vec::new();
+    let prepare_res: anyhow::Result<()> = (|| {
+        if let Some(ref outbox) = hardy_cfg.outbox {
+            ensure_file_cla_dir(cla_name, outbox, &mut created_dirs)?;
+            let canon = std::fs::canonicalize(outbox).with_context(|| {
+                format!(
+                    "Failed to canonicalize outbox '{}' for File CLA '{cla_name}'",
+                    outbox.display()
+                )
+            })?;
+            if canon.to_str().is_none() {
+                anyhow::bail!(
+                    "File CLA '{cla_name}' outbox '{}' is not valid UTF-8",
+                    canon.display()
+                );
+            }
+            #[cfg(unix)]
+            check_spool_dir_permissions(cla_name, "outbox", &canon, allow_permissive)?;
+        }
+        for inbox in hardy_cfg.peers.values() {
+            ensure_file_cla_dir(cla_name, inbox, &mut created_dirs)?;
+            let canon = std::fs::canonicalize(inbox).with_context(|| {
+                format!(
+                    "Failed to canonicalize inbox '{}' for File CLA '{cla_name}'",
+                    inbox.display()
+                )
+            })?;
+            if canon.to_str().is_none() {
+                anyhow::bail!(
+                    "File CLA '{cla_name}' peer inbox '{}' is not valid UTF-8",
+                    canon.display()
+                );
+            }
+            #[cfg(unix)]
+            check_spool_dir_permissions(cla_name, "peer inbox", &canon, allow_permissive)?;
+        }
+        Ok(())
+    })();
+
+    if let Err(e) = prepare_res {
+        for dir in created_dirs.iter().rev() {
+            let _ = std::fs::remove_dir(dir);
+        }
+        return Err(e);
+    }
+
+    let cla = hardy_file_cla::Cla::new(hardy_cfg).map_err(|e| {
+        for dir in created_dirs.iter().rev() {
+            let _ = std::fs::remove_dir(dir);
+        }
+        anyhow::anyhow!("Failed to initialize File CLA '{cla_name}': {e}")
+    })?;
+    Ok(Arc::new(cla))
+}
+
 /// Provisions spool directories (`0700` on Unix), validates path invariants across
-/// all `file-cla` instances, and constructs the [`hardy_file_cla::Cla`] instance.
+/// all `file-cla` instances, and prepares a [`PreparedFileCla`] for registration.
+///
+/// When `cla_config.enabled` is `false`, spool paths are validated and reserved in
+/// `registry` without instantiating [`hardy_file_cla::Cla`] or starting any watcher.
 pub(crate) fn init_file_cla(
     cla_config: &ClaConfig,
     registry: &mut FileClaPathRegistry,
-) -> anyhow::Result<(Arc<hardy_file_cla::Cla>, ClaInit)> {
+) -> anyhow::Result<PreparedFileCla> {
     let parsed = parse_file_cla_config(cla_config)?;
     let file_cfg = parsed.hardy_cfg;
     let max_bundle_size = parsed.max_bundle_size;
@@ -310,7 +393,7 @@ pub(crate) fn init_file_cla(
     // before registering/starting hardy-file-cla; clean up newly created
     // directories if validation fails.
     let mut created_dirs = Vec::new();
-    let validate_res: anyhow::Result<(Option<PathBuf>, Vec<PathBuf>)> = (|| {
+    let validate_res: anyhow::Result<ValidatedFileClaPaths> = (|| {
         let canon_outbox = if let Some(ref outbox) = file_cfg.outbox {
             ensure_file_cla_dir(&cla_config.name, outbox, &mut created_dirs)?;
             let canon = std::fs::canonicalize(outbox).with_context(|| {
@@ -320,6 +403,13 @@ pub(crate) fn init_file_cla(
                     cla_config.name
                 )
             })?;
+            if canon.to_str().is_none() {
+                anyhow::bail!(
+                    "File CLA '{}' outbox '{}' is not valid UTF-8",
+                    cla_config.name,
+                    canon.display()
+                );
+            }
             if registry.inboxes.contains(&canon) {
                 anyhow::bail!(
                     "File CLA '{}' shares directory '{}' as both outbox and peer inbox (would cause a forwarding loop)",
@@ -375,6 +465,7 @@ pub(crate) fn init_file_cla(
         });
 
         let mut cla_inboxes = HashSet::new();
+        let mut canon_peers = HashMap::with_capacity(file_cfg.peers.len());
         let mut validated_inboxes = Vec::with_capacity(file_cfg.peers.len());
         for (peer_eid, inbox) in &file_cfg.peers {
             ensure_file_cla_dir(&cla_config.name, inbox, &mut created_dirs)?;
@@ -385,6 +476,13 @@ pub(crate) fn init_file_cla(
                     cla_config.name
                 )
             })?;
+            if canon.to_str().is_none() {
+                anyhow::bail!(
+                    "File CLA '{}' peer inbox '{}' is not valid UTF-8",
+                    cla_config.name,
+                    canon.display()
+                );
+            }
             #[cfg(unix)]
             check_spool_dir_permissions(&cla_config.name, "peer inbox", &canon, allow_permissive)?;
             if !cla_inboxes.insert(canon.clone()) {
@@ -409,12 +507,21 @@ pub(crate) fn init_file_cla(
                     canon.display()
                 );
             }
+            canon_peers.insert(peer_eid.clone(), canon.clone());
             validated_inboxes.push(canon);
         }
-        Ok((canon_outbox, validated_inboxes))
+        Ok(ValidatedFileClaPaths {
+            outbox: canon_outbox,
+            peers: canon_peers,
+            inboxes: validated_inboxes,
+        })
     })();
 
-    let (canon_outbox, validated_inboxes) = match validate_res {
+    let ValidatedFileClaPaths {
+        outbox: canon_outbox,
+        peers: canon_peers,
+        inboxes: validated_inboxes,
+    } = match validate_res {
         Ok(v) => v,
         Err(e) => {
             for dir in created_dirs.iter().rev() {
@@ -424,19 +531,35 @@ pub(crate) fn init_file_cla(
         }
     };
 
-    info!(
-        "Initializing File CLA '{}' (outbox={:?}, peers={}, max_bundle_size={:?})",
-        cla_config.name,
-        file_cfg.outbox,
-        file_cfg.peers.len(),
-        max_bundle_size
-    );
-    let cla = hardy_file_cla::Cla::new(&file_cfg).map_err(|e| {
-        for dir in created_dirs.iter().rev() {
-            let _ = std::fs::remove_dir(dir);
-        }
-        anyhow::anyhow!("Failed to initialize File CLA '{}': {e}", cla_config.name)
-    })?;
+    let canonical_cfg = hardy_file_cla::Config {
+        outbox: canon_outbox.clone(),
+        peers: canon_peers,
+    };
+
+    let prebuilt = if cla_config.enabled {
+        info!(
+            "Initializing File CLA '{}' (outbox={:?}, peers={}, max_bundle_size={:?})",
+            cla_config.name,
+            canonical_cfg.outbox,
+            canonical_cfg.peers.len(),
+            max_bundle_size
+        );
+        let cla = hardy_file_cla::Cla::new(&canonical_cfg).map_err(|e| {
+            for dir in created_dirs.iter().rev() {
+                let _ = std::fs::remove_dir(dir);
+            }
+            anyhow::anyhow!("Failed to initialize File CLA '{}': {e}", cla_config.name)
+        })?;
+        Some(Arc::new(cla))
+    } else {
+        info!(
+            "Initializing File CLA '{}' dormant (disabled; outbox={:?}, peers={})",
+            cla_config.name,
+            canonical_cfg.outbox,
+            canonical_cfg.peers.len()
+        );
+        None
+    };
 
     let mut owned = RegisteredFileClaPaths::default();
     if let Some(canon) = canon_outbox {
@@ -456,12 +579,16 @@ pub(crate) fn init_file_cla(
         .registered_by_cla
         .insert(cla_config.name.clone(), owned);
 
-    let cla: Arc<hardy_file_cla::Cla> = Arc::new(cla);
     let init = ClaInit {
         max_bundle_size,
         ..ClaInit::default()
     };
-    Ok((cla, init))
+    Ok(PreparedFileCla {
+        hardy_cfg: canonical_cfg,
+        prebuilt,
+        init,
+        allow_permissive_spool: allow_permissive,
+    })
 }
 
 fn normalize_path_without_creating(path: &Path) -> anyhow::Result<PathBuf> {
@@ -963,9 +1090,33 @@ mod tests {
             }),
         );
         let mut reg = FileClaPathRegistry::for_config(&HamConfig::default());
-        assert!(init_file_cla(&cfg, &mut reg).is_ok());
+        let prepared = init_file_cla(&cfg, &mut reg).unwrap();
+        assert!(prepared.prebuilt.is_some());
         assert!(init_file_cla(&cfg, &mut reg).is_err());
         reg.release("rel-cla");
         assert!(init_file_cla(&cfg, &mut reg).is_ok());
+    }
+
+    #[test]
+    fn disabled_file_cla_stays_dormant_without_prebuilding_engine() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outbox = tmp.path().join("dormant_out");
+        let inbox = tmp.path().join("dormant_in");
+        let mut cfg = make_cla(
+            "dormant-file",
+            json!({
+                "outbox": outbox,
+                "peers": { "dtn://f4peer/": inbox }
+            }),
+        );
+        cfg.enabled = false;
+        let mut reg = FileClaPathRegistry::for_config(&HamConfig::default());
+        let prepared = init_file_cla(&cfg, &mut reg).unwrap();
+        assert!(
+            prepared.prebuilt.is_none(),
+            "disabled file-cla must not instantiate hardy_file_cla::Cla at startup"
+        );
+        assert!(prepared.hardy_cfg.outbox.is_some());
+        assert_eq!(prepared.hardy_cfg.peers.len(), 1);
     }
 }

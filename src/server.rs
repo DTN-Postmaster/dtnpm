@@ -37,7 +37,7 @@ use dtnpm_web_core::{ModuleContext, WebBundleInjector, WebModule};
 
 type TcpPeerEntry = (
     String,
-    Arc<hardy_tcpclv4::Tcpclv4>,
+    Arc<crate::cla_runtime::ManagedTcpclv4Cla>,
     Vec<SocketAddr>,
     Option<u32>,
 );
@@ -221,6 +221,11 @@ impl HamServer {
             )> = None;
             let mut cla_coord_cmds = Vec::new();
             let cla_aliases = cla_config.effective_aliases();
+            let gate = if cla_config.enabled {
+                dtnpm_core::cla_observer::ClaLifecycleGate::new()
+            } else {
+                dtnpm_core::cla_observer::ClaLifecycleGate::new_silenced()
+            };
             let (cla, init, cla_type_name, runtime_handle): (
                 Arc<dyn Cla>,
                 ClaInit,
@@ -228,46 +233,15 @@ impl HamServer {
                 Arc<dyn dtnpm_core::cla_supervisor::ClaRuntimeHandle>,
             ) = match cla_config.cla_type {
                 ClaType::TcpClv4(tcp_cfg) => {
-                    let mut b = hardy_tcpclv4::Tcpclv4::builder();
-                    if let Some(listeners) = tcp_cfg.listeners {
-                        for addr in listeners {
-                            b = b.listen(addr);
-                        }
-                    } else if let Some(addr) = tcp_cfg.address {
-                        b = b.listen(addr);
-                    } else {
-                        b = b.listen_default();
-                    }
-
-                    if tcp_cfg.require_tls == Some(false) {
-                        info!(
-                            "TCPCLv4 '{}': TLS disabled for amateur radio compliance",
-                            cla_config.name
-                        );
-                    } else if tcp_cfg.require_tls == Some(true) {
-                        warn!("TCPCLv4 '{}': TLS enabled", cla_config.name);
-                    }
-
-                    if let Some(mru) = tcp_cfg.segment_mru {
-                        b = b.segment_mru(mru);
-                    }
-                    if let Some(mru) = tcp_cfg.transfer_mru {
-                        b = b.transfer_mru(mru);
-                    }
-
-                    let cla = Arc::new(b.build().context("Failed to build TCPCLv4 CLA")?);
-                    let init = cla.cla_init();
-
                     let mut default_tcp_peers = Vec::new();
-                    if let Some(peers) = tcp_cfg.peers {
-                        let mut resolved_peers = Vec::new();
+                    let mut resolved_peers = Vec::new();
+                    if let Some(ref peers) = tcp_cfg.peers {
                         for peer_str in peers {
                             match peer_str.to_socket_addrs() {
                                 Ok(addrs) => {
                                     for addr in addrs {
                                         resolved_peers.push(addr);
                                         default_tcp_peers.push(addr);
-                                        cla_manager.register_tcp_peer(cla.clone(), addr).await;
 
                                         if let Some(ref sched) = cla_config.schedule {
                                             if let Some((schedule, sched_retries)) =
@@ -322,27 +296,41 @@ impl HamServer {
                                 }
                             }
                         }
-                        if cla_config.enabled
-                            && cla_config.schedule.is_none()
-                            && !resolved_peers.is_empty()
-                        {
-                            tcp_peers.push((
-                                cla_config.name.clone(),
-                                cla.clone(),
-                                resolved_peers,
-                                cla_config.max_retries,
-                            ));
-                        }
+                    }
+
+                    let managed = Arc::new(
+                        crate::cla_runtime::ManagedTcpclv4Cla::new(
+                            cla_config.name.clone(),
+                            tcp_cfg,
+                            cla_manager.clone(),
+                            gate.clone(),
+                            default_tcp_peers.clone(),
+                            cla_config.enabled,
+                        )
+                        .await?,
+                    );
+                    let init = managed.cla_init();
+
+                    if cla_config.enabled
+                        && cla_config.schedule.is_none()
+                        && !resolved_peers.is_empty()
+                    {
+                        tcp_peers.push((
+                            cla_config.name.clone(),
+                            managed.clone(),
+                            resolved_peers,
+                            cla_config.max_retries,
+                        ));
                     }
 
                     let runtime_handle: Arc<dyn dtnpm_core::cla_supervisor::ClaRuntimeHandle> =
                         Arc::new(crate::cla_runtime::TcpclRuntimeHandle {
-                            cla: cla.clone(),
+                            cla: managed.clone(),
                             cla_manager: cla_manager.clone(),
                             cla_name: cla_config.name.clone(),
                             default_peers: default_tcp_peers,
                         });
-                    (cla, init, "tcpclv4", runtime_handle)
+                    (managed, init, "tcpclv4", runtime_handle)
                 }
 
                 #[cfg(feature = "cla-mercury")]
@@ -536,19 +524,27 @@ impl HamServer {
                         }
                         #[cfg(feature = "cla-file")]
                         "file-cla" | "file" => {
-                            let (cla, init) = {
+                            let prepared = {
                                 let mut reg = file_cla_registry.lock().await;
                                 init_file_cla(&cla_config, &mut reg)?
                             };
+                            let managed = Arc::new(crate::cla_runtime::ManagedFileCla::new(
+                                cla_config.name.clone(),
+                                prepared.hardy_cfg,
+                                prepared.prebuilt,
+                                prepared.allow_permissive_spool,
+                                gate.clone(),
+                                cla_config.enabled,
+                            ));
                             let runtime_handle: Arc<
                                 dyn dtnpm_core::cla_supervisor::ClaRuntimeHandle,
                             > = Arc::new(crate::cla_runtime::FileClaRuntimeHandle {
                                 cla_name: cla_config.name.clone(),
-                                cla: cla.clone(),
+                                cla: managed.clone(),
                                 registry: file_cla_registry.clone(),
                             });
-                            let cla_dyn: Arc<dyn Cla> = cla;
-                            (cla_dyn, init, "file-cla", runtime_handle)
+                            let cla_dyn: Arc<dyn Cla> = managed;
+                            (cla_dyn, prepared.init, "file-cla", runtime_handle)
                         }
                         _ => {
                             warn!(
@@ -572,11 +568,6 @@ impl HamServer {
             let observer: Arc<dyn dtnpm_core::cla_observer::PeerObserver> = Arc::new(
                 crate::cla_runtime::ClaProgressObserver::new(cla_manager.clone(), inner_observer),
             );
-            let gate = if cla_config.enabled {
-                dtnpm_core::cla_observer::ClaLifecycleGate::new()
-            } else {
-                dtnpm_core::cla_observer::ClaLifecycleGate::new_silenced()
-            };
             let cla: Arc<dyn Cla> = dtnpm_core::cla_observer::ObservedCla::wrap_with_gate(
                 cla_config.name.clone(),
                 cla_type_name,
@@ -910,16 +901,22 @@ impl HamServer {
             );
         }
 
-        for (cla_name, cla, addrs, max_retries) in &self.tcp_peers {
+        for (cla_name, managed_cla, addrs, max_retries) in &self.tcp_peers {
+            let activation_cancel = managed_cla.reset_continuous_dial_token().await;
             for peer_addr in addrs {
                 let peer_addr = *peer_addr;
-                let cla = cla.clone();
+                let managed_cla = managed_cla.clone();
                 let cla_name = cla_name.clone();
                 let cla_manager = self.cla_manager.clone();
                 let cancel = self.tasks.cancel_token().clone();
+                let activation_cancel = activation_cancel.clone();
                 let max_retries = *max_retries;
                 hardy_async::spawn!(self.tasks, "tcpcl_peer_connector", async move {
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    tokio::select! {
+                        _ = cancel.cancelled() => return,
+                        _ = activation_cancel.cancelled() => return,
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+                    }
                     let mut backoff = dtnpm_core::backoff::ExponentialBackoff::new(
                         dtnpm_core::backoff::BackoffConfig::with_bounds(
                             std::time::Duration::from_secs(1),
@@ -929,15 +926,23 @@ impl HamServer {
                     );
 
                     loop {
-                        if cla_manager
-                            .is_cla_or_peer_silenced(&cla_name, Some(&peer_addr.to_string()))
-                            .await
+                        if activation_cancel.is_cancelled()
+                            || cla_manager
+                                .is_cla_or_peer_silenced(&cla_name, Some(&peer_addr.to_string()))
+                                .await
                         {
                             backoff.reset();
                             break;
                         }
+                        let Some(cla) = managed_cla.active_cla() else {
+                            break;
+                        };
                         tokio::select! {
                             _ = cancel.cancelled() => break,
+                            _ = activation_cancel.cancelled() => {
+                                backoff.reset();
+                                break;
+                            }
                             res = cla_manager.connect_tcp_peer(&cla, peer_addr) => {
                                 match res {
                                     Ok(true) => {
@@ -954,6 +959,10 @@ impl HamServer {
                                         break;
                                     }
                                     Err(e) => {
+                                        if activation_cancel.is_cancelled() {
+                                            backoff.reset();
+                                            break;
+                                        }
                                         let Some(retry_delay) = backoff.next_delay() else {
                                             tracing::info!(
                                                 "TCPCL startup dialing to {} reached max_retries ({}); stopping retries.",
@@ -970,6 +979,10 @@ impl HamServer {
                                         );
                                         tokio::select! {
                                             _ = cancel.cancelled() => break,
+                                            _ = activation_cancel.cancelled() => {
+                                                backoff.reset();
+                                                break;
+                                            }
                                             _ = tokio::time::sleep(retry_delay) => {}
                                         }
                                     }

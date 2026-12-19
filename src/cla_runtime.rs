@@ -1,8 +1,10 @@
 //! Runtime CLA adapters (`ClaRuntimeHandle`) and dynamic hot-registration factory
 //! (`HamClaEngineFactory`) bridging `dtnpm` concrete CLA engines with `dtnpm_core::ClaManager`.
 
-use std::net::ToSocketAddrs;
+use core::num::NonZeroU64;
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -14,13 +16,19 @@ use dtnpm_core::cla_supervisor::{
     ClaBuiltRuntime, ClaEngineFactory, ClaOperationalState, ClaRuntimeHandle, ConfigTrustSource,
     InFlightTransferDto, ModemProcessSupervisor, TncTelemetryDto, now_epoch_ms,
 };
-use dtnpm_core::config::cla::{ClaConfig, ClaType, ScheduleConfig, cla_control_probe_addr};
+use dtnpm_core::config::cla::{
+    ClaConfig, ClaType, ScheduleConfig, Tcpclv4HamConfig, cla_control_probe_addr,
+};
 use dtnpm_core::coordinator::{ContactCoordinator, ContactSchedule, ContactTarget};
 #[cfg(any(feature = "cla-ltp", feature = "cla-hqfbp"))]
 use dtnpm_core::kiss_hw::KissHardwareRequest;
 use hardy_async::{CancellationToken, TaskPool, async_trait};
 use hardy_bpa::bpa::{Bpa, BpaRegistration};
-use hardy_bpa::cla::{Cla, ClaAddress, ClaInit};
+use hardy_bpa::cla::{
+    Acceptance, Cla, ClaAddress, ClaAddressType, ClaInit, ForwardBundleResult, Result as ClaResult,
+    Sink, TransferOutcome,
+};
+use hardy_bpa::stream::{Receiver, Segment};
 use hardy_bpv7::bundle::Id;
 use hardy_bpv7::eid::NodeId;
 use tokio::sync::{OnceCell, watch};
@@ -65,6 +73,7 @@ impl dtnpm_core::coordinator::ContactExecutionEndpoint for AuxProcessEndpointWra
 enum RetryOutcome<T> {
     Done(T),
     Silenced,
+    #[cfg_attr(not(feature = "cla-mercury"), allow(dead_code))]
     TimedOut(Option<String>),
 }
 
@@ -74,6 +83,7 @@ async fn retry_until_deadline<T, F, Fut>(
     peer_id: &str,
     duration: Duration,
     failure_prefix: &str,
+    cancel: Option<&CancellationToken>,
     mut op: F,
 ) -> RetryOutcome<T>
 where
@@ -85,16 +95,33 @@ where
     let mut last_err = None;
 
     while tokio::time::Instant::now() < deadline {
-        if mgr.is_cla_or_peer_silenced(cla_name, Some(peer_id)).await {
+        if cancel.is_some_and(CancellationToken::is_cancelled)
+            || mgr.is_cla_or_peer_silenced(cla_name, Some(peer_id)).await
+        {
             backoff.reset();
             return RetryOutcome::Silenced;
         }
-        match op().await {
+        let op_res = if let Some(tok) = cancel {
+            tokio::select! {
+                _ = tok.cancelled() => {
+                    backoff.reset();
+                    return RetryOutcome::Silenced;
+                }
+                res = op() => res,
+            }
+        } else {
+            op().await
+        };
+        match op_res {
             Ok(val) => {
                 backoff.reset();
                 return RetryOutcome::Done(val);
             }
             Err(msg) => {
+                if cancel.is_some_and(CancellationToken::is_cancelled) {
+                    backoff.reset();
+                    return RetryOutcome::Silenced;
+                }
                 mgr.push_console(
                     cla_name,
                     "TNC",
@@ -109,27 +136,523 @@ where
                 let Some(delay) = backoff.next_delay() else {
                     break;
                 };
-                tokio::time::sleep(delay.min(remaining)).await;
+                if let Some(tok) = cancel {
+                    tokio::select! {
+                        _ = tok.cancelled() => {
+                            backoff.reset();
+                            return RetryOutcome::Silenced;
+                        }
+                        _ = tokio::time::sleep(delay.min(remaining)) => {}
+                    }
+                } else {
+                    tokio::time::sleep(delay.min(remaining)).await;
+                }
             }
         }
     }
     RetryOutcome::TimedOut(last_err)
 }
 
+/// BPA registration context captured once by long-lived managed CLA wrappers so
+/// inner upstream engines (`hardy_tcpclv4::Tcpclv4`, `hardy_file_cla::Cla`) can be
+/// cleanly stopped on pause/disable and restarted on resume/enable without
+/// unregistering the outer CLA from Hardy BPA or `ClaManager`.
+#[derive(Clone)]
+struct RegisteredBpaContext {
+    sink: Arc<dyn Sink>,
+    node_ids: Vec<NodeId>,
+    max_bundle_size: Option<NonZeroU64>,
+}
+
+/// Scoped child [`Sink`] handed to an active inner upstream CLA instance.
+///
+/// Prevents inner teardown from unregistering the long-lived parent BPA registration,
+/// converts teardown/silence dispatches into `Err(Disconnected)` (preventing `file-cla`
+/// from quarantining valid bundles into `refused/` during pause/disable), and tracks
+/// advertised peer addresses so deactivation cleanly withdraws them from `ClaLifecycleGate`.
+struct ChildClaSink {
+    parent: Arc<dyn Sink>,
+    gate: Arc<ClaLifecycleGate>,
+    alive: AtomicBool,
+    tracked_peers: tokio::sync::Mutex<Vec<ClaAddress>>,
+}
+
+impl ChildClaSink {
+    fn new(parent: Arc<dyn Sink>, gate: Arc<ClaLifecycleGate>) -> Self {
+        Self {
+            parent,
+            gate,
+            alive: AtomicBool::new(true),
+            tracked_peers: tokio::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn is_live(&self) -> bool {
+        self.alive.load(Ordering::Acquire) && !self.gate.is_silenced()
+    }
+
+    fn mark_dead(&self) {
+        self.alive.store(false, Ordering::Release);
+    }
+
+    async fn withdraw_tracked_peers(&self) {
+        let peers = {
+            let mut guard = self.tracked_peers.lock().await;
+            std::mem::take(&mut *guard)
+        };
+        for addr in peers {
+            let _ = self.parent.remove_peer(&addr).await;
+        }
+    }
+}
+
+struct ChildClaSinkHandle(Arc<ChildClaSink>);
+
+#[async_trait]
+impl Sink for ChildClaSinkHandle {
+    async fn unregister(&self) {
+        // Inner engine unregistration must never tear down the long-lived parent BPA registration.
+    }
+
+    async fn dispatch(
+        &self,
+        peer_node: Option<&NodeId>,
+        peer_addr: Option<&ClaAddress>,
+        stream: &mut dyn Receiver<Segment>,
+    ) -> ClaResult<Acceptance> {
+        if !self.0.is_live() {
+            return Err(hardy_bpa::cla::Error::Disconnected);
+        }
+        let res = self.0.parent.dispatch(peer_node, peer_addr, stream).await;
+        if matches!(res, Ok(Acceptance::Refused)) && !self.0.is_live() {
+            return Err(hardy_bpa::cla::Error::Disconnected);
+        }
+        res
+    }
+
+    async fn add_peer(&self, cla_addr: ClaAddress, node_ids: &[NodeId]) -> ClaResult<bool> {
+        if !self.0.is_live() {
+            return Ok(false);
+        }
+        // Record before awaiting `parent.add_peer`: `ObservedClaSink` records `known_peers`
+        // prior to forwarding to BPA, so tracking first ensures teardown always clears it.
+        {
+            let mut peers = self.0.tracked_peers.lock().await;
+            if !peers.contains(&cla_addr) {
+                peers.push(cla_addr.clone());
+            }
+        }
+        self.0.parent.add_peer(cla_addr, node_ids).await
+    }
+
+    async fn remove_peer(&self, cla_addr: &ClaAddress) -> ClaResult<bool> {
+        if !self.0.alive.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        {
+            let mut peers = self.0.tracked_peers.lock().await;
+            peers.retain(|a| a != cla_addr);
+        }
+        self.0.parent.remove_peer(cla_addr).await
+    }
+
+    async fn transfer_outcome(&self, bundle_id: &Id, outcome: TransferOutcome) -> ClaResult<()> {
+        self.0.parent.transfer_outcome(bundle_id, outcome).await
+    }
+}
+
+struct ActiveInner<T> {
+    cla: Arc<T>,
+    child_sink: Arc<ChildClaSink>,
+}
+
+/// Default TCPCLv4 transfer MRU (1 GiB), matching `hardy_tcpclv4::builder::Tcpclv4Builder`.
+const DEFAULT_TCPCLV4_TRANSFER_MRU_BYTES: u64 = 0x4000_0000;
+
+fn build_tcpclv4_engine(
+    cla_name: &str,
+    tcp_cfg: &Tcpclv4HamConfig,
+) -> anyhow::Result<Arc<hardy_tcpclv4::Tcpclv4>> {
+    let mut b = hardy_tcpclv4::Tcpclv4::builder();
+    if let Some(ref listeners) = tcp_cfg.listeners {
+        for addr in listeners {
+            b = b.listen(*addr);
+        }
+    } else if let Some(addr) = tcp_cfg.address {
+        b = b.listen(addr);
+    } else {
+        b = b.listen_default();
+    }
+
+    if tcp_cfg.require_tls == Some(false) {
+        info!("TCPCLv4 '{cla_name}': TLS disabled for amateur radio compliance");
+    } else if tcp_cfg.require_tls == Some(true) {
+        warn!("TCPCLv4 '{cla_name}': TLS enabled");
+    }
+
+    if let Some(mru) = tcp_cfg.segment_mru {
+        b = b.segment_mru(mru);
+    }
+    if let Some(mru) = tcp_cfg.transfer_mru {
+        b = b.transfer_mru(mru);
+    }
+
+    Ok(Arc::new(b.build().context("Failed to build TCPCLv4 CLA")?))
+}
+
+struct TcpclLifecycleState {
+    registered: Option<RegisteredBpaContext>,
+    desired_active: bool,
+    permanently_unregistered: bool,
+    pending_prebuilt: Option<Arc<hardy_tcpclv4::Tcpclv4>>,
+    active: Option<ActiveInner<hardy_tcpclv4::Tcpclv4>>,
+    activation_cancel: CancellationToken,
+    continuous_dial_cancel: CancellationToken,
+}
+
+/// Long-lived lifecycle wrapper around `hardy_tcpclv4::Tcpclv4` keeping the BPA
+/// registration, `ObservedCla`, and `ClaLifecycleGate` intact in-place across
+/// dormant startup, pause/resume, and disable/enable transitions.
+pub struct ManagedTcpclv4Cla {
+    cla_name: String,
+    tcp_cfg: Tcpclv4HamConfig,
+    cla_manager: ClaManager,
+    gate: Arc<ClaLifecycleGate>,
+    default_peers: Vec<SocketAddr>,
+    current: std::sync::RwLock<Option<Arc<hardy_tcpclv4::Tcpclv4>>>,
+    lifecycle: tokio::sync::Mutex<TcpclLifecycleState>,
+}
+
+impl ManagedTcpclv4Cla {
+    /// Creates a new lifecycle-managed TCPCLv4 CLA wrapper.
+    ///
+    /// When `initial_enabled` is `false`, zero listening sockets are bound and zero
+    /// peers are registered in `cla_manager` until [`activate`](Self::activate) is called.
+    pub async fn new(
+        cla_name: String,
+        tcp_cfg: Tcpclv4HamConfig,
+        cla_manager: ClaManager,
+        gate: Arc<ClaLifecycleGate>,
+        default_peers: Vec<SocketAddr>,
+        initial_enabled: bool,
+    ) -> anyhow::Result<Self> {
+        let activation_cancel = CancellationToken::new();
+        let continuous_dial_cancel = activation_cancel.child_token();
+        let pending_prebuilt = if initial_enabled {
+            let cla = build_tcpclv4_engine(&cla_name, &tcp_cfg)?;
+            for &addr in &default_peers {
+                cla_manager.register_tcp_peer(cla.clone(), addr).await;
+            }
+            Some(cla)
+        } else {
+            activation_cancel.cancel();
+            info!("TCPCLv4 '{cla_name}' initialized dormant (disabled; zero sockets bound)");
+            None
+        };
+
+        Ok(Self {
+            cla_name,
+            tcp_cfg,
+            cla_manager,
+            gate,
+            default_peers,
+            current: std::sync::RwLock::new(None),
+            lifecycle: tokio::sync::Mutex::new(TcpclLifecycleState {
+                registered: None,
+                desired_active: initial_enabled,
+                permanently_unregistered: false,
+                pending_prebuilt,
+                active: None,
+                activation_cancel,
+                continuous_dial_cancel,
+            }),
+        })
+    }
+
+    /// Returns the BPA registration metadata without binding any listening socket.
+    #[must_use]
+    pub fn cla_init(&self) -> ClaInit {
+        ClaInit {
+            address_type: Some(ClaAddressType::Tcp),
+            lane_count: None,
+            max_bundle_size: self
+                .tcp_cfg
+                .transfer_mru
+                .or_else(|| NonZeroU64::new(DEFAULT_TCPCLV4_TRANSFER_MRU_BYTES)),
+        }
+    }
+
+    /// Returns the currently active underlying `Tcpclv4` instance, if running.
+    #[must_use]
+    pub fn active_cla(&self) -> Option<Arc<hardy_tcpclv4::Tcpclv4>> {
+        self.current
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Returns `true` when an underlying `Tcpclv4` engine is actively registered and running.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.current
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    /// Returns the currently bound listening addresses, or empty when dormant/paused/disabled.
+    #[must_use]
+    pub fn listen_addresses(&self) -> Vec<SocketAddr> {
+        self.current
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|cla| cla.listen_addresses().to_vec())
+            .unwrap_or_default()
+    }
+
+    /// Returns a cancellation token cancelled whenever this CLA is paused, disabled, or unregistered.
+    pub async fn activation_cancel_token(&self) -> CancellationToken {
+        self.lifecycle.lock().await.activation_cancel.clone()
+    }
+
+    /// Cancels any previously spawned continuous dial loops for this CLA and returns
+    /// a fresh child token linked to the current `activation_cancel` generation so
+    /// at most one continuous dial loop per peer can run at any time.
+    pub async fn reset_continuous_dial_token(&self) -> CancellationToken {
+        let mut guard = self.lifecycle.lock().await;
+        guard.continuous_dial_cancel.cancel();
+        let next = guard.activation_cancel.child_token();
+        guard.continuous_dial_cancel = next.clone();
+        next
+    }
+
+    async fn resolve_current_peers(&self) -> Vec<SocketAddr> {
+        if let Some(cfg) = self.cla_manager.get_cla_config(&self.cla_name).await
+            && let ClaType::TcpClv4(tcp_cfg) = cfg.cla_type
+        {
+            return resolve_tcp_peer_addrs(tcp_cfg.peers.as_deref().unwrap_or(&[])).await;
+        }
+        self.default_peers.clone()
+    }
+
+    async fn register_tcp_peers(&self, cla: &Arc<hardy_tcpclv4::Tcpclv4>) {
+        let peers = self.resolve_current_peers().await;
+        for addr in peers {
+            self.cla_manager.register_tcp_peer(cla.clone(), addr).await;
+        }
+    }
+
+    async fn register_inner_locked(
+        &self,
+        guard: &mut TcpclLifecycleState,
+        ctx: &RegisteredBpaContext,
+        cla: Arc<hardy_tcpclv4::Tcpclv4>,
+    ) {
+        if guard.activation_cancel.is_cancelled() {
+            guard.activation_cancel = CancellationToken::new();
+            guard.continuous_dial_cancel = guard.activation_cancel.child_token();
+        }
+        let child_sink = Arc::new(ChildClaSink::new(ctx.sink.clone(), self.gate.clone()));
+        cla.on_register(
+            Box::new(ChildClaSinkHandle(child_sink.clone())),
+            &ctx.node_ids,
+            ctx.max_bundle_size,
+        )
+        .await;
+        *self.current.write().unwrap_or_else(|e| e.into_inner()) = Some(cla.clone());
+        self.register_tcp_peers(&cla).await;
+        guard.active = Some(ActiveInner { cla, child_sink });
+    }
+
+    async fn teardown_locked(&self, guard: &mut TcpclLifecycleState, permanent: bool) -> bool {
+        let was_active =
+            guard.desired_active || guard.active.is_some() || guard.pending_prebuilt.is_some();
+        if permanent {
+            guard.permanently_unregistered = true;
+        }
+        guard.desired_active = false;
+        guard.activation_cancel.cancel();
+        *self.current.write().unwrap_or_else(|e| e.into_inner()) = None;
+
+        if let Some(prebuilt) = guard.pending_prebuilt.take() {
+            self.cla_manager.unregister_tcp_cla(&prebuilt).await;
+            drop(prebuilt);
+        }
+
+        if let Some(active) = guard.active.take() {
+            active.child_sink.mark_dead();
+            active.cla.on_unregister().await;
+            active.child_sink.withdraw_tracked_peers().await;
+            self.cla_manager.unregister_tcp_cla(&active.cla).await;
+            info!(
+                cla = %self.cla_name,
+                "TCPCLv4 listener and active sessions stopped"
+            );
+        }
+        was_active
+    }
+
+    /// Binds listeners and activates the underlying `Tcpclv4` instance in-place.
+    ///
+    /// Returns `Ok(true)` only when this call transitioned an inactive CLA into an
+    /// active running engine; returns `Ok(false)` if it was already active or is still
+    /// waiting for initial BPA `on_register`.
+    pub async fn activate(&self) -> Result<bool, String> {
+        let mut guard = self.lifecycle.lock().await;
+        if guard.permanently_unregistered {
+            return Err(format!(
+                "TCPCLv4 CLA '{}' has been permanently unregistered",
+                self.cla_name
+            ));
+        }
+        if guard.active.is_some() {
+            guard.desired_active = true;
+            return Ok(false);
+        }
+
+        let cla = match guard.pending_prebuilt.take() {
+            Some(c) => c,
+            None => build_tcpclv4_engine(&self.cla_name, &self.tcp_cfg)
+                .map_err(|e| format!("Failed to start TCPCLv4 CLA '{}': {e}", self.cla_name))?,
+        };
+
+        let activated_now = if let Some(ctx) = guard.registered.clone() {
+            self.register_inner_locked(&mut guard, &ctx, cla).await;
+            true
+        } else {
+            if guard.activation_cancel.is_cancelled() {
+                guard.activation_cancel = CancellationToken::new();
+                guard.continuous_dial_cancel = guard.activation_cancel.child_token();
+            }
+            self.register_tcp_peers(&cla).await;
+            guard.pending_prebuilt = Some(cla);
+            false
+        };
+
+        guard.desired_active = true;
+        Ok(activated_now)
+    }
+
+    /// Tears down active TCPCLv4 sessions, stops all listener sockets, cancels in-flight
+    /// dial tasks, and withdraws tracked peers while keeping the outer BPA registration intact.
+    ///
+    /// Returns `true` if an active or armed engine was torn down.
+    pub async fn deactivate(&self) -> bool {
+        let mut guard = self.lifecycle.lock().await;
+        self.teardown_locked(&mut guard, false).await
+    }
+
+    /// Permanently tears down the inner engine, notifies peer observers, and unregisters
+    /// the outer CLA from Hardy BPA.
+    pub async fn shutdown_and_unregister(&self) {
+        let parent_sink = {
+            let mut guard = self.lifecycle.lock().await;
+            self.teardown_locked(&mut guard, true).await;
+            guard.registered.as_ref().map(|ctx| ctx.sink.clone())
+        };
+
+        if let Some(sink) = parent_sink {
+            sink.unregister().await;
+        }
+    }
+}
+
+async fn resolve_tcp_peer_addrs(raw_peers: &[String]) -> Vec<SocketAddr> {
+    let mut peers = Vec::new();
+    for peer_str in raw_peers {
+        if let Ok(addr) = peer_str.parse::<SocketAddr>() {
+            if !peers.contains(&addr) {
+                peers.push(addr);
+            }
+        } else if let Ok(addrs) = tokio::net::lookup_host(peer_str).await {
+            for addr in addrs {
+                if !peers.contains(&addr) {
+                    peers.push(addr);
+                }
+            }
+        }
+    }
+    peers
+}
+
+#[async_trait]
+impl Cla for ManagedTcpclv4Cla {
+    async fn on_register(
+        &self,
+        sink: Box<dyn Sink>,
+        node_ids: &[NodeId],
+        max_bundle_size: Option<NonZeroU64>,
+    ) {
+        let mut guard = self.lifecycle.lock().await;
+        let ctx = RegisteredBpaContext {
+            sink: Arc::from(sink),
+            node_ids: node_ids.to_vec(),
+            max_bundle_size,
+        };
+        guard.registered = Some(ctx.clone());
+
+        if guard.permanently_unregistered || !guard.desired_active || guard.active.is_some() {
+            return;
+        }
+
+        let cla = match guard.pending_prebuilt.take() {
+            Some(c) => c,
+            None => match build_tcpclv4_engine(&self.cla_name, &self.tcp_cfg) {
+                Ok(c) => c,
+                Err(e) => {
+                    warn!(
+                        cla = %self.cla_name,
+                        "Failed to start TCPCLv4 CLA during BPA registration: {e}"
+                    );
+                    guard.desired_active = false;
+                    guard.activation_cancel.cancel();
+                    return;
+                }
+            },
+        };
+
+        self.register_inner_locked(&mut guard, &ctx, cla).await;
+    }
+
+    async fn on_unregister(&self) {
+        let mut guard = self.lifecycle.lock().await;
+        self.teardown_locked(&mut guard, true).await;
+    }
+
+    async fn forward(
+        &self,
+        lane: Option<u32>,
+        cla_addr: &ClaAddress,
+        bundle_id: &Id,
+        total_len: u64,
+        stream: &mut dyn Receiver<Segment>,
+    ) -> ClaResult<ForwardBundleResult> {
+        let Some(cla) = self.active_cla() else {
+            return Ok(ForwardBundleResult::NoNeighbour);
+        };
+        cla.forward(lane, cla_addr, bundle_id, total_len, stream)
+            .await
+    }
+}
+
 /// Runtime handle for `Tcpclv4`.
 pub struct TcpclRuntimeHandle {
-    pub cla: Arc<hardy_tcpclv4::Tcpclv4>,
+    pub cla: Arc<ManagedTcpclv4Cla>,
     pub cla_manager: ClaManager,
     pub cla_name: String,
     pub default_peers: Vec<std::net::SocketAddr>,
 }
 
 impl TcpclRuntimeHandle {
-    fn spawn_continuous_dials(&self, max_retries: Option<u32>) {
-        for &addr in &self.default_peers {
-            let cla = self.cla.clone();
+    async fn spawn_continuous_dials(&self, max_retries: Option<u32>) {
+        let peers = self.cla.resolve_current_peers().await;
+        let dial_cancel = self.cla.reset_continuous_dial_token().await;
+        for addr in peers {
+            let managed = self.cla.clone();
             let mgr = self.cla_manager.clone();
             let cla_name = self.cla_name.clone();
+            let cancel = dial_cancel.clone();
             tokio::spawn(async move {
                 let mut backoff = ExponentialBackoff::new(BackoffConfig::with_bounds(
                     Duration::from_secs(2),
@@ -137,14 +660,25 @@ impl TcpclRuntimeHandle {
                     max_retries,
                 ));
                 loop {
-                    if mgr
-                        .is_cla_or_peer_silenced(&cla_name, Some(&addr.to_string()))
-                        .await
+                    if cancel.is_cancelled()
+                        || mgr
+                            .is_cla_or_peer_silenced(&cla_name, Some(&addr.to_string()))
+                            .await
                     {
                         backoff.reset();
                         break;
                     }
-                    match mgr.connect_tcp_peer(&cla, addr).await {
+                    let Some(cla) = managed.active_cla() else {
+                        break;
+                    };
+                    let res = tokio::select! {
+                        _ = cancel.cancelled() => {
+                            backoff.reset();
+                            break;
+                        }
+                        res = mgr.connect_tcp_peer(&cla, addr) => res,
+                    };
+                    match res {
                         Ok(true) => {
                             backoff.reset();
                             mgr.push_console(
@@ -160,6 +694,10 @@ impl TcpclRuntimeHandle {
                             break;
                         }
                         Err(e) => {
+                            if cancel.is_cancelled() {
+                                backoff.reset();
+                                break;
+                            }
                             mgr.push_console(
                                 &cla_name,
                                 "TNC",
@@ -169,7 +707,13 @@ impl TcpclRuntimeHandle {
                             let Some(delay) = backoff.next_delay() else {
                                 break;
                             };
-                            tokio::time::sleep(delay).await;
+                            tokio::select! {
+                                _ = cancel.cancelled() => {
+                                    backoff.reset();
+                                    break;
+                                }
+                                _ = tokio::time::sleep(delay) => {}
+                            }
                         }
                     }
                 }
@@ -187,11 +731,21 @@ impl ClaRuntimeHandle for TcpclRuntimeHandle {
         _until_drained: bool,
     ) -> Result<(), String> {
         let targets: Vec<std::net::SocketAddr> = match peer.as_deref().map(str::trim) {
-            Some(p) if !p.is_empty() => p
-                .to_socket_addrs()
-                .map(|iter| iter.collect())
-                .map_err(|e| format!("Invalid TCPCLv4 peer address '{p}': {e}"))?,
-            _ => self.default_peers.clone(),
+            Some(p) if !p.is_empty() => match p.parse::<SocketAddr>() {
+                Ok(addr) => vec![addr],
+                Err(_) => tokio::net::lookup_host(p)
+                    .await
+                    .map(|iter| iter.collect())
+                    .map_err(|e| format!("Invalid TCPCLv4 peer address '{p}': {e}"))?,
+            },
+            _ => {
+                let resolved = self.cla.resolve_current_peers().await;
+                if resolved.is_empty() {
+                    self.default_peers.clone()
+                } else {
+                    resolved
+                }
+            }
         };
         if targets.is_empty() {
             return Err("No TCPCLv4 peer address specified or configured".to_string());
@@ -201,10 +755,12 @@ impl ClaRuntimeHandle for TcpclRuntimeHandle {
         } else {
             duration
         };
+        let activation_cancel = self.cla.activation_cancel_token().await;
         for addr in targets {
-            let cla = self.cla.clone();
+            let managed = self.cla.clone();
             let mgr = self.cla_manager.clone();
             let cla_name = self.cla_name.clone();
+            let cancel = activation_cancel.clone();
             tokio::spawn(async move {
                 let peer_str = addr.to_string();
                 if let RetryOutcome::Done(connected) = retry_until_deadline(
@@ -213,10 +769,14 @@ impl ClaRuntimeHandle for TcpclRuntimeHandle {
                     &peer_str,
                     window_dur,
                     "TCPCLv4 connect to",
+                    Some(&cancel),
                     || {
                         let mgr = mgr.clone();
-                        let cla = cla.clone();
+                        let managed = managed.clone();
                         async move {
+                            let cla = managed
+                                .active_cla()
+                                .ok_or_else(|| "TCPCLv4 CLA is not active".to_string())?;
                             mgr.connect_tcp_peer(&cla, addr)
                                 .await
                                 .map_err(|e| e.to_string())
@@ -238,29 +798,42 @@ impl ClaRuntimeHandle for TcpclRuntimeHandle {
     }
 
     async fn pause(&self) -> Result<(), String> {
-        self.cla_manager
-            .push_console(
-                &self.cla_name,
-                "TNC",
-                "TCPCLv4 paused; peers silenced".to_string(),
-            )
-            .await;
+        if self.cla.deactivate().await {
+            self.cla_manager
+                .push_console(
+                    &self.cla_name,
+                    "TNC",
+                    "TCPCLv4 paused; listener and sessions closed".to_string(),
+                )
+                .await;
+        }
         Ok(())
     }
 
     async fn disable(&self) -> Result<(), String> {
-        self.pause().await
+        if self.cla.deactivate().await {
+            self.cla_manager
+                .push_console(
+                    &self.cla_name,
+                    "TNC",
+                    "TCPCLv4 disabled; listener and sessions closed".to_string(),
+                )
+                .await;
+        }
+        Ok(())
     }
 
     async fn resume(&self) -> Result<(), String> {
-        if let Some(cfg) = self.cla_manager.get_cla_config(&self.cla_name).await
+        let activated_now = self.cla.activate().await?;
+        if activated_now
+            && let Some(cfg) = self.cla_manager.get_cla_config(&self.cla_name).await
             && !cfg.is_scheduled_or_oneshot()
             && !self
                 .cla_manager
                 .is_cla_or_peer_silenced(&self.cla_name, None)
                 .await
         {
-            self.spawn_continuous_dials(cfg.max_retries);
+            self.spawn_continuous_dials(cfg.max_retries).await;
         }
         Ok(())
     }
@@ -271,7 +844,7 @@ impl ClaRuntimeHandle for TcpclRuntimeHandle {
 
     async fn snapshot_tnc(&self) -> TncTelemetryDto {
         TncTelemetryDto {
-            online: true,
+            online: self.cla.is_active(),
             sampled_at_ms: Some(now_epoch_ms()),
             protocol: "tcpclv4".to_string(),
             ..Default::default()
@@ -279,8 +852,7 @@ impl ClaRuntimeHandle for TcpclRuntimeHandle {
     }
 
     async fn shutdown_and_unregister(&self) {
-        self.cla_manager.unregister_tcp_cla(&self.cla).await;
-        self.cla.unregister().await;
+        self.cla.shutdown_and_unregister().await;
     }
 }
 
@@ -427,6 +999,7 @@ impl ClaRuntimeHandle for MercuryRuntimeHandle {
                 &target,
                 duration,
                 "Mercury ARQ connect to",
+                None,
                 || {
                     let cla = cla.clone();
                     let target = target.clone();
@@ -686,11 +1259,230 @@ impl ClaRuntimeHandle for HqfbpRuntimeHandle {
     }
 }
 
-/// Runtime handle for `file-cla` instances supporting clean `unregister()` and path registry release.
+#[cfg(feature = "cla-file")]
+struct FileClaLifecycleState {
+    registered: Option<RegisteredBpaContext>,
+    desired_active: bool,
+    permanently_unregistered: bool,
+    pending_prebuilt: Option<Arc<hardy_file_cla::Cla>>,
+    active: Option<ActiveInner<hardy_file_cla::Cla>>,
+}
+
+/// Long-lived lifecycle wrapper around `hardy_file_cla::Cla` ensuring dormant startup
+/// starts zero filesystem watchers, and pause/disable tears down active watcher tasks
+/// without unregistering the outer CLA from Hardy BPA or quarantining outbox bundles.
+#[cfg(feature = "cla-file")]
+pub(crate) struct ManagedFileCla {
+    cla_name: String,
+    hardy_cfg: hardy_file_cla::Config,
+    allow_permissive_spool: bool,
+    gate: Arc<ClaLifecycleGate>,
+    current: std::sync::RwLock<Option<Arc<hardy_file_cla::Cla>>>,
+    lifecycle: tokio::sync::Mutex<FileClaLifecycleState>,
+}
+
+#[cfg(feature = "cla-file")]
+impl ManagedFileCla {
+    pub(crate) fn new(
+        cla_name: String,
+        hardy_cfg: hardy_file_cla::Config,
+        prebuilt: Option<Arc<hardy_file_cla::Cla>>,
+        allow_permissive_spool: bool,
+        gate: Arc<ClaLifecycleGate>,
+        initial_enabled: bool,
+    ) -> Self {
+        Self {
+            cla_name,
+            hardy_cfg,
+            allow_permissive_spool,
+            gate,
+            current: std::sync::RwLock::new(None),
+            lifecycle: tokio::sync::Mutex::new(FileClaLifecycleState {
+                registered: None,
+                desired_active: initial_enabled,
+                permanently_unregistered: false,
+                pending_prebuilt: if initial_enabled { prebuilt } else { None },
+                active: None,
+            }),
+        }
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.current
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    async fn register_inner_locked(
+        &self,
+        guard: &mut FileClaLifecycleState,
+        ctx: &RegisteredBpaContext,
+        cla: Arc<hardy_file_cla::Cla>,
+    ) {
+        let child_sink = Arc::new(ChildClaSink::new(ctx.sink.clone(), self.gate.clone()));
+        cla.on_register(
+            Box::new(ChildClaSinkHandle(child_sink.clone())),
+            &ctx.node_ids,
+            ctx.max_bundle_size,
+        )
+        .await;
+        *self.current.write().unwrap_or_else(|e| e.into_inner()) = Some(cla.clone());
+        guard.active = Some(ActiveInner { cla, child_sink });
+    }
+
+    async fn teardown_locked(&self, guard: &mut FileClaLifecycleState, permanent: bool) -> bool {
+        let was_active =
+            guard.desired_active || guard.active.is_some() || guard.pending_prebuilt.is_some();
+        if permanent {
+            guard.permanently_unregistered = true;
+        }
+        guard.desired_active = false;
+        let _ = guard.pending_prebuilt.take();
+        *self.current.write().unwrap_or_else(|e| e.into_inner()) = None;
+
+        if let Some(active) = guard.active.take() {
+            active.child_sink.mark_dead();
+            active.cla.on_unregister().await;
+            active.child_sink.withdraw_tracked_peers().await;
+            info!(cla = %self.cla_name, "File CLA watcher stopped");
+        }
+        was_active
+    }
+
+    /// Starts the underlying `hardy_file_cla::Cla` watcher and peer registrations in-place,
+    /// re-enforcing ADR 0023 `0700` spool creation and fail-closed permission checks.
+    pub(crate) async fn activate(&self) -> Result<(), String> {
+        let mut guard = self.lifecycle.lock().await;
+        if guard.permanently_unregistered {
+            return Err(format!(
+                "File CLA '{}' has been permanently unregistered",
+                self.cla_name
+            ));
+        }
+        if guard.active.is_some() {
+            guard.desired_active = true;
+            return Ok(());
+        }
+
+        let cla = match guard.pending_prebuilt.take() {
+            Some(c) => c,
+            None => crate::file_cla::build_file_cla_engine(
+                &self.cla_name,
+                &self.hardy_cfg,
+                self.allow_permissive_spool,
+            )
+            .map_err(|e| format!("Failed to start File CLA '{}': {e}", self.cla_name))?,
+        };
+
+        if let Some(ctx) = guard.registered.clone() {
+            self.register_inner_locked(&mut guard, &ctx, cla).await;
+            info!(cla = %self.cla_name, "File CLA watcher started");
+        } else {
+            guard.pending_prebuilt = Some(cla);
+        }
+
+        guard.desired_active = true;
+        Ok(())
+    }
+
+    /// Stops the filesystem watcher and forwarder tasks and withdraws peer routes
+    /// while keeping the outer BPA registration and path registry reservation intact.
+    pub(crate) async fn deactivate(&self) -> bool {
+        let mut guard = self.lifecycle.lock().await;
+        self.teardown_locked(&mut guard, false).await
+    }
+
+    /// Permanently tears down the watcher, notifies peer observers, and unregisters
+    /// the outer CLA from Hardy BPA.
+    pub(crate) async fn shutdown_and_unregister(&self) {
+        let parent_sink = {
+            let mut guard = self.lifecycle.lock().await;
+            self.teardown_locked(&mut guard, true).await;
+            guard.registered.as_ref().map(|ctx| ctx.sink.clone())
+        };
+
+        if let Some(sink) = parent_sink {
+            sink.unregister().await;
+        }
+    }
+}
+
+#[cfg(feature = "cla-file")]
+#[async_trait]
+impl Cla for ManagedFileCla {
+    async fn on_register(
+        &self,
+        sink: Box<dyn Sink>,
+        node_ids: &[NodeId],
+        max_bundle_size: Option<NonZeroU64>,
+    ) {
+        let mut guard = self.lifecycle.lock().await;
+        let ctx = RegisteredBpaContext {
+            sink: Arc::from(sink),
+            node_ids: node_ids.to_vec(),
+            max_bundle_size,
+        };
+        guard.registered = Some(ctx.clone());
+
+        if guard.permanently_unregistered || !guard.desired_active || guard.active.is_some() {
+            return;
+        }
+
+        let cla = match guard.pending_prebuilt.take() {
+            Some(c) => c,
+            None => match crate::file_cla::build_file_cla_engine(
+                &self.cla_name,
+                &self.hardy_cfg,
+                self.allow_permissive_spool,
+            ) {
+                Ok(c) => c,
+                Err(e) => {
+                    warn!(
+                        cla = %self.cla_name,
+                        "Failed to start File CLA during BPA registration: {e}"
+                    );
+                    guard.desired_active = false;
+                    return;
+                }
+            },
+        };
+
+        self.register_inner_locked(&mut guard, &ctx, cla).await;
+    }
+
+    async fn on_unregister(&self) {
+        let mut guard = self.lifecycle.lock().await;
+        self.teardown_locked(&mut guard, true).await;
+    }
+
+    async fn forward(
+        &self,
+        lane: Option<u32>,
+        cla_addr: &ClaAddress,
+        bundle_id: &Id,
+        total_len: u64,
+        stream: &mut dyn Receiver<Segment>,
+    ) -> ClaResult<ForwardBundleResult> {
+        let cla_opt = self
+            .current
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some(cla) = cla_opt else {
+            return Ok(ForwardBundleResult::NoNeighbour);
+        };
+        cla.forward(lane, cla_addr, bundle_id, total_len, stream)
+            .await
+    }
+}
+
+/// Runtime handle for `file-cla` instances supporting dormant startup, watcher
+/// pause/resume teardown, clean `unregister()`, and path registry release.
 #[cfg(feature = "cla-file")]
 pub(crate) struct FileClaRuntimeHandle {
     pub(crate) cla_name: String,
-    pub(crate) cla: Arc<hardy_file_cla::Cla>,
+    pub(crate) cla: Arc<ManagedFileCla>,
     pub(crate) registry: Arc<tokio::sync::Mutex<crate::file_cla::FileClaPathRegistry>>,
 }
 
@@ -705,9 +1497,27 @@ impl ClaRuntimeHandle for FileClaRuntimeHandle {
     ) -> Result<(), String> {
         Ok(())
     }
+
+    async fn pause(&self) -> Result<(), String> {
+        self.cla.deactivate().await;
+        Ok(())
+    }
+
+    async fn disable(&self) -> Result<(), String> {
+        self.pause().await
+    }
+
+    async fn resume(&self) -> Result<(), String> {
+        self.cla.activate().await
+    }
+
+    async fn enable(&self) -> Result<(), String> {
+        self.resume().await
+    }
+
     async fn snapshot_tnc(&self) -> TncTelemetryDto {
         TncTelemetryDto {
-            online: true,
+            online: self.cla.is_active(),
             sampled_at_ms: Some(now_epoch_ms()),
             protocol: "file-cla".to_string(),
             ..Default::default()
@@ -715,7 +1525,7 @@ impl ClaRuntimeHandle for FileClaRuntimeHandle {
     }
 
     async fn shutdown_and_unregister(&self) {
-        self.cla.unregister().await;
+        self.cla.shutdown_and_unregister().await;
         self.registry.lock().await.release(&self.cla_name);
     }
 }
@@ -1235,8 +2045,13 @@ impl ClaEngineFactory for HamClaEngineFactory {
         let mut coordinator_cmd = None;
         let mut coordinator_cmds = Vec::new();
         let mut coordinator_status = None;
-        let mut pending_tcp_connects: Vec<(Arc<hardy_tcpclv4::Tcpclv4>, std::net::SocketAddr)> =
-            Vec::new();
+        let mut pending_tcp_connects: Option<(Arc<ManagedTcpclv4Cla>, Vec<std::net::SocketAddr>)> =
+            None;
+        let gate = if cfg.enabled {
+            ClaLifecycleGate::new()
+        } else {
+            ClaLifecycleGate::new_silenced()
+        };
 
         let (cla, init, cla_type_name, handle): (
             Arc<dyn Cla>,
@@ -1245,31 +2060,12 @@ impl ClaEngineFactory for HamClaEngineFactory {
             Arc<dyn ClaRuntimeHandle>,
         ) = match &cfg.cla_type {
             ClaType::TcpClv4(tcp_cfg) => {
-                let mut b = hardy_tcpclv4::Tcpclv4::builder();
-                if let Some(ref listeners) = tcp_cfg.listeners {
-                    for addr in listeners {
-                        b = b.listen(*addr);
-                    }
-                } else if let Some(addr) = tcp_cfg.address {
-                    b = b.listen(addr);
-                } else {
-                    b = b.listen_default();
-                }
-                if let Some(mru) = tcp_cfg.segment_mru {
-                    b = b.segment_mru(mru);
-                }
-                if let Some(mru) = tcp_cfg.transfer_mru {
-                    b = b.transfer_mru(mru);
-                }
-                let cla = Arc::new(b.build().context("Failed to build TCPCLv4 CLA")?);
-                let init = cla.cla_init();
                 let mut default_peers = Vec::new();
                 if let Some(ref peers) = tcp_cfg.peers {
                     for peer_str in peers {
                         if let Ok(addrs) = peer_str.to_socket_addrs() {
                             for addr in addrs {
                                 default_peers.push(addr);
-                                self.cla_manager.register_tcp_peer(cla.clone(), addr).await;
                                 if let Some(ref sched) = cfg.schedule
                                     && let Some((schedule, sched_retries)) =
                                         parse_schedule_config(sched)
@@ -1305,20 +2101,33 @@ impl ClaEngineFactory for HamClaEngineFactory {
                                         self.global_cancel.clone(),
                                         cancel_rx.clone(),
                                     );
-                                } else if cfg.enabled {
-                                    pending_tcp_connects.push((cla.clone(), addr));
                                 }
                             }
                         }
                     }
                 }
+                let managed = Arc::new(
+                    ManagedTcpclv4Cla::new(
+                        cfg.name.clone(),
+                        tcp_cfg.clone(),
+                        self.cla_manager.clone(),
+                        gate.clone(),
+                        default_peers.clone(),
+                        cfg.enabled,
+                    )
+                    .await?,
+                );
+                let init = managed.cla_init();
+                if cfg.enabled && cfg.schedule.is_none() && !default_peers.is_empty() {
+                    pending_tcp_connects = Some((managed.clone(), default_peers.clone()));
+                }
                 let handle: Arc<dyn ClaRuntimeHandle> = Arc::new(TcpclRuntimeHandle {
-                    cla: cla.clone(),
+                    cla: managed.clone(),
                     cla_manager: self.cla_manager.clone(),
                     cla_name: cfg.name.clone(),
                     default_peers,
                 });
-                (cla, init, "tcpclv4", handle)
+                (managed, init, "tcpclv4", handle)
             }
             #[cfg(feature = "cla-mercury")]
             ClaType::MercuryArq(mercury_cfg) => {
@@ -1429,17 +2238,25 @@ impl ClaEngineFactory for HamClaEngineFactory {
                     }
                     #[cfg(feature = "cla-file")]
                     "file-cla" | "file" => {
-                        let (cla, init) = {
+                        let prepared = {
                             let mut reg = self.file_cla_registry.lock().await;
                             crate::file_cla::init_file_cla(cfg, &mut reg)?
                         };
+                        let managed = Arc::new(ManagedFileCla::new(
+                            cfg.name.clone(),
+                            prepared.hardy_cfg,
+                            prepared.prebuilt,
+                            prepared.allow_permissive_spool,
+                            gate.clone(),
+                            cfg.enabled,
+                        ));
                         let handle: Arc<dyn ClaRuntimeHandle> = Arc::new(FileClaRuntimeHandle {
                             cla_name: cfg.name.clone(),
-                            cla: cla.clone(),
+                            cla: managed.clone(),
                             registry: self.file_cla_registry.clone(),
                         });
-                        let cla_dyn: Arc<dyn Cla> = cla;
-                        (cla_dyn, init, "file-cla", handle)
+                        let cla_dyn: Arc<dyn Cla> = managed;
+                        (cla_dyn, prepared.init, "file-cla", handle)
                     }
                     other => {
                         anyhow::bail!("Hot-registration of CLA type '{other}' is not supported");
@@ -1458,11 +2275,6 @@ impl ClaEngineFactory for HamClaEngineFactory {
             self.cla_manager.clone(),
             inner_observer,
         ));
-        let gate = if cfg.enabled {
-            ClaLifecycleGate::new()
-        } else {
-            ClaLifecycleGate::new_silenced()
-        };
         let reg_cla = ObservedCla::wrap_with_gate(
             cfg.name.clone(),
             cla_type_name,
@@ -1489,53 +2301,77 @@ impl ClaEngineFactory for HamClaEngineFactory {
             let _ = handle.disable().await;
         }
 
-        for (tcp_cla, peer_addr) in pending_tcp_connects {
-            let mgr = self.cla_manager.clone();
-            let cla_name_owned = cfg.name.clone();
-            let global_cancel = self.global_cancel.clone();
-            let mut per_cla_rx = cancel_rx.clone();
-            let max_retries = cfg.max_retries;
-            tokio::spawn(async move {
-                let mut backoff = ExponentialBackoff::new(BackoffConfig::with_bounds(
-                    Duration::from_secs(1),
-                    Duration::from_secs(60),
-                    max_retries,
-                ));
-                loop {
-                    if mgr
-                        .is_cla_or_peer_silenced(&cla_name_owned, Some(&peer_addr.to_string()))
-                        .await
-                    {
-                        backoff.reset();
-                        break;
-                    }
-                    tokio::select! {
-                        _ = global_cancel.cancelled() => break,
-                        res = per_cla_rx.changed() => {
-                            let _ = res;
+        if let Some((managed_cla, peer_addrs)) = pending_tcp_connects {
+            let dial_cancel = managed_cla.reset_continuous_dial_token().await;
+            for peer_addr in peer_addrs {
+                let managed_cla = managed_cla.clone();
+                let mgr = self.cla_manager.clone();
+                let cla_name_owned = cfg.name.clone();
+                let global_cancel = self.global_cancel.clone();
+                let activation_cancel = dial_cancel.clone();
+                let mut per_cla_rx = cancel_rx.clone();
+                let max_retries = cfg.max_retries;
+                tokio::spawn(async move {
+                    let mut backoff = ExponentialBackoff::new(BackoffConfig::with_bounds(
+                        Duration::from_secs(1),
+                        Duration::from_secs(60),
+                        max_retries,
+                    ));
+                    loop {
+                        if activation_cancel.is_cancelled()
+                            || mgr
+                                .is_cla_or_peer_silenced(
+                                    &cla_name_owned,
+                                    Some(&peer_addr.to_string()),
+                                )
+                                .await
+                        {
+                            backoff.reset();
                             break;
                         }
-                        res = mgr.connect_tcp_peer(&tcp_cla, peer_addr) => {
-                            match res {
-                                Ok(_) => {
-                                    backoff.reset();
-                                    break;
-                                }
-                                Err(e) => {
-                                    warn!("Hot-registered TCPCLv4 connect to {peer_addr} failed: {e}");
-                                    let Some(delay) = backoff.next_delay() else {
+                        let Some(tcp_cla) = managed_cla.active_cla() else {
+                            break;
+                        };
+                        tokio::select! {
+                            _ = global_cancel.cancelled() => break,
+                            _ = activation_cancel.cancelled() => {
+                                backoff.reset();
+                                break;
+                            }
+                            res = per_cla_rx.changed() => {
+                                let _ = res;
+                                break;
+                            }
+                            res = mgr.connect_tcp_peer(&tcp_cla, peer_addr) => {
+                                match res {
+                                    Ok(_) => {
+                                        backoff.reset();
                                         break;
-                                    };
-                                    tokio::select! {
-                                        _ = global_cancel.cancelled() => break,
-                                        _ = tokio::time::sleep(delay) => {}
+                                    }
+                                    Err(e) => {
+                                        if activation_cancel.is_cancelled() {
+                                            backoff.reset();
+                                            break;
+                                        }
+                                        warn!("Hot-registered TCPCLv4 connect to {peer_addr} failed: {e}");
+                                        let Some(delay) = backoff.next_delay() else {
+                                            break;
+                                        };
+                                        tokio::select! {
+                                            _ = global_cancel.cancelled() => break,
+                                            _ = activation_cancel.cancelled() => {
+                                                backoff.reset();
+                                                break;
+                                            }
+                                            _ = tokio::time::sleep(delay) => {}
+                                        }
                                     }
                                 }
                             }
                         }
                     }
-                }
-            });
+                });
+            }
         }
 
         let console = self
