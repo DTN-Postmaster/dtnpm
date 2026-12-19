@@ -41,12 +41,21 @@ application:
     max-storage: "300MB"
 
 # Local gRPC Interface (for CLI utilities: dtnsend, dtnprint, dtntrigger, dtnfiles)
-# Note: grpc.auth.enabled defaults to true (fail-closed). Set grpc.auth.enabled: false
-# explicitly on loopback for unauthenticated local development.
+# Note: grpc.auth.enabled defaults to true (fail-closed TCP). On Unix, when
+# storage.in-memory: false and port is 50051, dtnpm automatically binds a local
+# Unix Domain Socket ($XDG_RUNTIME_DIR/dtnpm/dtnpm.sock, else /run/dtnpm/dtnpm.sock
+# or <data-dir>/dtnpm.sock) auto-discovered by local CLIs on 127.0.0.1:50051 (ADR 0006).
+# Set grpc.auth.enabled: false explicitly on loopback for unauthenticated local development.
 # ---------------------------------------------------------------------------------
 grpc:
   enabled: true
   address: "127.0.0.1:50051"
+  # auth:
+  #   enabled: true
+  #   # Default Unix Domain Socket (ADR 0006): $XDG_RUNTIME_DIR/dtnpm/dtnpm.sock (mode 0600,
+  #   # auto-discovered by local CLIs targeting 127.0.0.1:50051). Set socket-path: "" to
+  #   # explicitly opt out of automatic UDS binding, or provide a custom path.
+  #   # socket-path: ""
 
 # Web Dashboard & REST API
 # -------------------------

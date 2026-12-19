@@ -67,6 +67,93 @@ pub struct HamServer {
     tasks: TaskPool,
 }
 
+fn has_explicit_grpc_socket(grpc: &dtnpm_core::config::GrpcConfig) -> bool {
+    grpc.auth
+        .socket_path
+        .as_deref()
+        .is_some_and(|p| !p.as_os_str().is_empty())
+}
+
+fn build_grpc_server_config(
+    grpc: &dtnpm_core::config::GrpcConfig,
+) -> Option<hardy_proto::server::Config> {
+    if grpc.enabled || has_explicit_grpc_socket(grpc) {
+        Some(hardy_proto::server::Config {
+            address: grpc.address,
+            services: vec![
+                "cla".into(),
+                "service".into(),
+                "application".into(),
+                "routing".into(),
+            ],
+        })
+    } else {
+        None
+    }
+}
+
+fn resolve_gateway_auth_config(
+    grpc_cfg: &dtnpm_core::config::GrpcConfig,
+    storage_in_memory: bool,
+    data_dir: &std::path::Path,
+) -> dtnpm_core::config::GrpcAuthConfig {
+    resolve_gateway_auth_config_with(grpc_cfg, storage_in_memory, || {
+        dtnpm_core::iam::grpc_guard::default_grpc_socket_path(Some(data_dir))
+    })
+}
+
+fn resolve_gateway_auth_config_with<F>(
+    grpc_cfg: &dtnpm_core::config::GrpcConfig,
+    storage_in_memory: bool,
+    resolve_default_socket: F,
+) -> dtnpm_core::config::GrpcAuthConfig
+where
+    F: FnOnce() -> Option<std::path::PathBuf>,
+{
+    let mut gateway_auth_cfg = grpc_cfg.auth.clone();
+    gateway_auth_cfg.enabled = grpc_cfg.enabled && grpc_cfg.auth.enabled;
+
+    match gateway_auth_cfg.socket_path.as_deref() {
+        Some(p) if p.as_os_str().is_empty() => {
+            // Explicit opt-out from ADR 0006 automatic UDS binding (`socket-path = ""`).
+            gateway_auth_cfg.socket_path = None;
+        }
+        None if gateway_auth_cfg.enabled
+            && !storage_in_memory
+            && grpc_cfg.address.port() == dtnpm_core::iam::grpc_guard::DEFAULT_GRPC_PORT =>
+        {
+            #[cfg(unix)]
+            if let Some(default_path) = resolve_default_socket() {
+                let has_socket_group = gateway_auth_cfg
+                    .socket_group
+                    .as_deref()
+                    .is_some_and(|g| !g.trim().is_empty());
+                if !has_socket_group
+                    && default_path
+                        != std::path::Path::new(
+                            dtnpm_core::iam::grpc_guard::SYSTEM_GRPC_SOCKET_PATH,
+                        )
+                {
+                    gateway_auth_cfg.socket_mode = "0600".to_string();
+                }
+                gateway_auth_cfg.socket_path = Some(default_path);
+            } else {
+                warn!(
+                    max_bytes = dtnpm_core::iam::grpc_guard::MAX_UNIX_SOCKET_PATH_LEN,
+                    "Skipping automatic default gRPC Unix Domain Socket binding because no safe socket path fits within sockaddr_un.sun_path; set [grpc.auth].socket-path explicitly if needed"
+                );
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = resolve_default_socket;
+            }
+        }
+        _ => {}
+    }
+
+    gateway_auth_cfg
+}
+
 fn validate_grpc_exposure(grpc: &dtnpm_core::config::GrpcConfig) -> anyhow::Result<()> {
     if grpc.enabled
         && !grpc.auth.enabled
@@ -723,19 +810,7 @@ impl HamServer {
         let bpa = Arc::new(builder.build().await.map_err(anyhow::Error::from_boxed)?);
         cla_factory.set_bpa(bpa.clone());
 
-        let grpc_config = if config.grpc.enabled || config.grpc.auth.socket_path.is_some() {
-            Some(hardy_proto::server::Config {
-                address: config.grpc.address,
-                services: vec![
-                    "cla".into(),
-                    "service".into(),
-                    "application".into(),
-                    "routing".into(),
-                ],
-            })
-        } else {
-            None
-        };
+        let grpc_config = build_grpc_server_config(&config.grpc);
 
         let service_tracker = ServiceTracker::new(bpa.clone());
         service_tracker.set_outbound_chat_mirror(internal_storage.clone(), config.node_id.clone());
@@ -1054,8 +1129,12 @@ impl HamServer {
                     "Exposing unauthenticated gRPC server on non-loopback address because [grpc.auth].allow-unauthenticated-non-loopback = true"
                 );
             }
-            let mut gateway_auth_cfg = auth_cfg.clone();
-            gateway_auth_cfg.enabled = self.config.grpc.enabled && auth_cfg.enabled;
+            let data_dir = self.config.storage.effective_data_dir();
+            let gateway_auth_cfg = resolve_gateway_auth_config(
+                &self.config.grpc,
+                self.config.storage.in_memory,
+                &data_dir,
+            );
             if gateway_auth_cfg.enabled || gateway_auth_cfg.socket_path.is_some() {
                 let use_ephemeral_internal = gateway_auth_cfg.enabled || !self.config.grpc.enabled;
                 let internal_addr = if use_ephemeral_internal {
@@ -1128,19 +1207,23 @@ impl HamServer {
                         self.tasks.cancel_token().clone(),
                     )
                     .await?;
-                if gateway_auth_cfg.enabled {
-                    info!(
-                        "gRPC authenticated TCP gateway listening on {}",
-                        grpc_config.address
-                    );
-                } else if self.config.grpc.enabled {
+                // GrpcSecurityGateway::start_with_gate already emits INFO startup lines
+                // for the authenticated TCP gateway and Unix Domain Socket
+                // (`... listening on <endpoint> -> <upstream>`). Only emit the direct
+                // unauthenticated TCP listener line here when TCP auth is disabled
+                // alongside an explicit UDS listener.
+                if !gateway_auth_cfg.enabled && self.config.grpc.enabled {
                     info!(
                         "gRPC application service listening on {}",
                         grpc_config.address
                     );
                 }
                 if let Some(sock) = active_sock {
-                    info!("gRPC Unix Domain Socket listening on {}", sock.display());
+                    tracing::debug!(
+                        socket = %sock.display(),
+                        mode = %gateway_auth_cfg.socket_mode,
+                        "Active gRPC Unix Domain Socket bound"
+                    );
                 }
             } else {
                 let server = GrpcServer::new(grpc_config, Arc::new(self.service_tracker.clone()))
@@ -1624,5 +1707,280 @@ mod tests {
             )
             .unwrap_or_else(|e| panic!("{label} migrated DB should reopen: {e}"));
         }
+    }
+
+    #[test]
+    fn test_resolve_gateway_auth_config_explicit_empty_socket_opts_out() {
+        use std::path::PathBuf;
+
+        let grpc_enabled_opt_out = dtnpm_core::config::GrpcConfig {
+            enabled: true,
+            address: "127.0.0.1:50051".parse().unwrap(),
+            auth: dtnpm_core::config::GrpcAuthConfig {
+                enabled: true,
+                socket_path: Some(PathBuf::from("")),
+                ..Default::default()
+            },
+        };
+        let resolved = resolve_gateway_auth_config_with(&grpc_enabled_opt_out, false, || {
+            panic!("default UDS resolver must not be called when socket-path is \"\"")
+        });
+        assert!(resolved.enabled);
+        assert_eq!(resolved.socket_path, None);
+        assert_eq!(resolved.socket_mode, "0660");
+        assert!(build_grpc_server_config(&grpc_enabled_opt_out).is_some());
+
+        // When grpc.enabled = false and socket-path = "", gRPC must remain disabled completely.
+        let grpc_disabled_opt_out = dtnpm_core::config::GrpcConfig {
+            enabled: false,
+            address: "127.0.0.1:50051".parse().unwrap(),
+            auth: dtnpm_core::config::GrpcAuthConfig {
+                enabled: true,
+                socket_path: Some(PathBuf::from("")),
+                ..Default::default()
+            },
+        };
+        assert!(!has_explicit_grpc_socket(&grpc_disabled_opt_out));
+        assert!(build_grpc_server_config(&grpc_disabled_opt_out).is_none());
+        let resolved_disabled =
+            resolve_gateway_auth_config_with(&grpc_disabled_opt_out, false, || {
+                panic!("default UDS resolver must not be called when grpc.enabled is false")
+            });
+        assert!(!resolved_disabled.enabled);
+        assert_eq!(resolved_disabled.socket_path, None);
+
+        // When grpc.enabled = true, auth.enabled = false, and socket-path = "",
+        // socket_path normalizes to None so no UDS gateway is started.
+        let grpc_unauth_opt_out = dtnpm_core::config::GrpcConfig {
+            enabled: true,
+            address: "127.0.0.1:50051".parse().unwrap(),
+            auth: dtnpm_core::config::GrpcAuthConfig {
+                enabled: false,
+                socket_path: Some(PathBuf::from("")),
+                ..Default::default()
+            },
+        };
+        let resolved_unauth = resolve_gateway_auth_config_with(&grpc_unauth_opt_out, false, || {
+            panic!("default UDS resolver must not be called when socket-path is \"\"")
+        });
+        assert!(!resolved_unauth.enabled);
+        assert_eq!(resolved_unauth.socket_path, None);
+
+        // Verify TOML and YAML deserialization of `socket-path = ""` triggers opt-out cleanly.
+        let dir = tempfile::tempdir().unwrap();
+        let toml_path = dir.path().join("opt_out.toml");
+        std::fs::write(
+            &toml_path,
+            "node-id = \"dtn://optout/\"\n[grpc]\nenabled = true\naddress = \"127.0.0.1:50051\"\n[grpc.auth]\nsocket-path = \"\"\n",
+        )
+        .unwrap();
+        let toml_cfg = HamConfig::load(Some(&toml_path)).unwrap();
+        let resolved_toml = resolve_gateway_auth_config_with(&toml_cfg.grpc, false, || {
+            panic!("TOML socket-path = \"\" must disable auto-UDS")
+        });
+        assert_eq!(resolved_toml.socket_path, None);
+
+        let yaml_path = dir.path().join("opt_out.yaml");
+        std::fs::write(
+            &yaml_path,
+            "node-id: \"dtn://optout/\"\ngrpc:\n  enabled: false\n  address: \"127.0.0.1:50051\"\n  auth:\n    socket-path: \"\"\n",
+        )
+        .unwrap();
+        let yaml_cfg = HamConfig::load(Some(&yaml_path)).unwrap();
+        assert!(build_grpc_server_config(&yaml_cfg.grpc).is_none());
+    }
+
+    #[test]
+    fn test_resolve_gateway_auth_config_explicit_custom_socket_preserves_path_and_mode() {
+        use std::path::PathBuf;
+
+        let custom_path = PathBuf::from("/var/run/dtnpm-custom/api.sock");
+        let grpc_cfg = dtnpm_core::config::GrpcConfig {
+            enabled: true,
+            address: "127.0.0.1:50051".parse().unwrap(),
+            auth: dtnpm_core::config::GrpcAuthConfig {
+                enabled: true,
+                socket_path: Some(custom_path.clone()),
+                socket_group: None,
+                socket_mode: "0640".to_string(),
+                ..Default::default()
+            },
+        };
+
+        let resolved = resolve_gateway_auth_config_with(&grpc_cfg, false, || {
+            panic!("default UDS resolver must not be called for explicit socket-path")
+        });
+        assert!(resolved.enabled);
+        assert_eq!(resolved.socket_path, Some(custom_path.clone()));
+        assert_eq!(resolved.socket_mode, "0640");
+
+        // UDS-only mode (grpc.enabled = false + non-empty socket_path) enables gRPC server config.
+        let uds_only = dtnpm_core::config::GrpcConfig {
+            enabled: false,
+            address: "127.0.0.1:50051".parse().unwrap(),
+            auth: dtnpm_core::config::GrpcAuthConfig {
+                enabled: true,
+                socket_path: Some(custom_path.clone()),
+                socket_group: None,
+                socket_mode: "0660".to_string(),
+                ..Default::default()
+            },
+        };
+        assert!(has_explicit_grpc_socket(&uds_only));
+        assert!(build_grpc_server_config(&uds_only).is_some());
+        let resolved_uds_only = resolve_gateway_auth_config_with(&uds_only, false, || {
+            panic!("default UDS resolver must not be called for explicit socket-path")
+        });
+        assert!(!resolved_uds_only.enabled);
+        assert_eq!(resolved_uds_only.socket_path, Some(custom_path));
+        assert_eq!(resolved_uds_only.socket_mode, "0660");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_resolve_gateway_auth_config_default_uds_and_permissions() {
+        use std::path::PathBuf;
+
+        let base_cfg = dtnpm_core::config::GrpcConfig {
+            enabled: true,
+            address: "127.0.0.1:50051".parse().unwrap(),
+            auth: dtnpm_core::config::GrpcAuthConfig {
+                enabled: true,
+                socket_path: None,
+                socket_group: None,
+                socket_mode: "0660".to_string(),
+                ..Default::default()
+            },
+        };
+
+        // 1. User-private auto-resolved socket without socket-group forces mode 0600.
+        let user_sock = PathBuf::from("/run/user/1000/dtnpm/dtnpm.sock");
+        let resolved_user =
+            resolve_gateway_auth_config_with(&base_cfg, false, || Some(user_sock.clone()));
+        assert!(resolved_user.enabled);
+        assert_eq!(resolved_user.socket_path, Some(user_sock.clone()));
+        assert_eq!(resolved_user.socket_mode, "0600");
+
+        // 2. Auto-resolved socket with explicit socket-group preserves configured socket_mode (0660).
+        let mut group_cfg = base_cfg.clone();
+        group_cfg.auth.socket_group = Some("dtnpm".to_string());
+        let resolved_group =
+            resolve_gateway_auth_config_with(&group_cfg, false, || Some(user_sock.clone()));
+        assert_eq!(resolved_group.socket_path, Some(user_sock.clone()));
+        assert_eq!(resolved_group.socket_mode, "0660");
+
+        // 2b. Blank socket-group ("") is treated as unset and still enforces mode 0600.
+        let mut blank_group_cfg = base_cfg.clone();
+        blank_group_cfg.auth.socket_group = Some("   ".to_string());
+        let resolved_blank_group =
+            resolve_gateway_auth_config_with(&blank_group_cfg, false, || Some(user_sock.clone()));
+        assert_eq!(resolved_blank_group.socket_path, Some(user_sock));
+        assert_eq!(resolved_blank_group.socket_mode, "0600");
+
+        // 3. System socket path (/run/dtnpm/dtnpm.sock) preserves configured socket_mode (0660).
+        let system_sock = PathBuf::from(dtnpm_core::iam::grpc_guard::SYSTEM_GRPC_SOCKET_PATH);
+        let resolved_system =
+            resolve_gateway_auth_config_with(&base_cfg, false, || Some(system_sock.clone()));
+        assert_eq!(resolved_system.socket_path, Some(system_sock));
+        assert_eq!(resolved_system.socket_mode, "0660");
+
+        // 4. If no safe path fits within sun_path (None), UDS binding is skipped cleanly.
+        let resolved_none = resolve_gateway_auth_config_with(&base_cfg, false, || None);
+        assert!(resolved_none.enabled);
+        assert_eq!(resolved_none.socket_path, None);
+
+        // 5. Real wrapper resolves a valid default socket path ending with dtnpm.sock
+        //    (using a fixed short data_dir so this check is independent of TMPDIR length).
+        let resolved_real =
+            resolve_gateway_auth_config(&base_cfg, false, std::path::Path::new("/tmp/dtnpm-test"));
+        let bound = resolved_real
+            .socket_path
+            .expect("default UDS path must resolve for short data_dir");
+        assert_eq!(
+            bound.file_name().and_then(|n| n.to_str()),
+            Some("dtnpm.sock")
+        );
+        let expected_mode = if bound
+            == std::path::Path::new(dtnpm_core::iam::grpc_guard::SYSTEM_GRPC_SOCKET_PATH)
+        {
+            "0660"
+        } else {
+            "0600"
+        };
+        assert_eq!(resolved_real.socket_mode, expected_mode);
+    }
+
+    #[test]
+    fn test_resolve_gateway_auth_config_skips_auto_uds_for_in_memory_non_default_port_or_unauth() {
+        // 1. storage.in_memory = true -> no auto-UDS.
+        let default_cfg = dtnpm_core::config::GrpcConfig {
+            enabled: true,
+            address: "127.0.0.1:50051".parse().unwrap(),
+            auth: dtnpm_core::config::GrpcAuthConfig {
+                enabled: true,
+                socket_path: None,
+                ..Default::default()
+            },
+        };
+        let resolved_mem = resolve_gateway_auth_config_with(&default_cfg, true, || {
+            panic!("default UDS resolver must not be called in in-memory mode")
+        });
+        assert!(resolved_mem.enabled);
+        assert_eq!(resolved_mem.socket_path, None);
+
+        // 2. Non-default port (not 50051) -> no auto-UDS.
+        let non_default_port_cfg = dtnpm_core::config::GrpcConfig {
+            enabled: true,
+            address: "127.0.0.1:41234".parse().unwrap(),
+            auth: dtnpm_core::config::GrpcAuthConfig {
+                enabled: true,
+                socket_path: None,
+                ..Default::default()
+            },
+        };
+        let resolved_port = resolve_gateway_auth_config_with(&non_default_port_cfg, false, || {
+            panic!("default UDS resolver must not be called for non-50051 ports")
+        });
+        assert!(resolved_port.enabled);
+        assert_eq!(resolved_port.socket_path, None);
+
+        // 3. auth.enabled = false -> no auto-UDS.
+        let unauth_cfg = dtnpm_core::config::GrpcConfig {
+            enabled: true,
+            address: "127.0.0.1:50051".parse().unwrap(),
+            auth: dtnpm_core::config::GrpcAuthConfig {
+                enabled: false,
+                socket_path: None,
+                ..Default::default()
+            },
+        };
+        let resolved_unauth = resolve_gateway_auth_config_with(&unauth_cfg, false, || {
+            panic!("default UDS resolver must not be called when grpc.auth.enabled is false")
+        });
+        assert!(!resolved_unauth.enabled);
+        assert_eq!(resolved_unauth.socket_path, None);
+
+        // Verify TOML and YAML deserialization of `socket-path = ""` triggers opt-out cleanly.
+        let dir = tempfile::tempdir().unwrap();
+        let toml_path = dir.path().join("opt_out.toml");
+        std::fs::write(
+            &toml_path,
+            "node-id = \"dtn://optout/\"\n[grpc]\nenabled = true\naddress = \"127.0.0.1:50051\"\n[grpc.auth]\nsocket-path = \"\"\n",
+        )
+        .unwrap();
+        let toml_cfg = HamConfig::load(Some(&toml_path)).unwrap();
+        let resolved_toml = resolve_gateway_auth_config_with(&toml_cfg.grpc, false, || {
+            panic!("TOML socket-path = \"\" must disable auto-UDS")
+        });
+        assert_eq!(resolved_toml.socket_path, None);
+
+        let yaml_path = dir.path().join("opt_out.yaml");
+        std::fs::write(
+            &yaml_path,
+            "node-id: \"dtn://optout/\"\ngrpc:\n  enabled: false\n  address: \"127.0.0.1:50051\"\n  auth:\n    socket-path: \"\"\n",
+        )
+        .unwrap();
+        let yaml_cfg = HamConfig::load(Some(&yaml_path)).unwrap();
+        assert!(build_grpc_server_config(&yaml_cfg.grpc).is_none());
     }
 }
