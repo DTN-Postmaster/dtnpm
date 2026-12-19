@@ -1,5 +1,5 @@
 use clap::Parser;
-use dtnpm_core::cli_security::{KeyStore, VerifyPolicy, VerifyResult, load_key, verify_bundle};
+use dtnpm_core::cli_security::{KeyStore, VerifyPolicy, load_key};
 use dtnpm_core::resolve_grpc_port;
 use hardy_bpa::async_trait;
 use hardy_bpa::bpa::BpaRegistration;
@@ -83,6 +83,24 @@ struct FilesService {
     policy: VerifyPolicy,
     metadata: bool,
     max_size_bytes: u64,
+}
+
+impl FilesService {
+    fn verify_incoming(
+        &self,
+        data: &[u8],
+        source: &Eid,
+        err_out: &mut impl std::io::Write,
+    ) -> dtnpm::CliVerifyOutcome {
+        dtnpm::verify_cli_bundle_with_writer(
+            data,
+            source,
+            &self.keystore,
+            self.policy,
+            self.verbose,
+            err_out,
+        )
+    }
 }
 
 fn detect_extension(data: &[u8]) -> &'static str {
@@ -346,36 +364,10 @@ impl BpaService for FilesService {
             }
         };
 
-        if self.policy != VerifyPolicy::Ignore {
-            let res = verify_bundle(&data, &self.keystore);
-            match res {
-                VerifyResult::Valid => {
-                    if self.verbose {
-                        eprintln!("Signature verified successfully for source {}", source);
-                    }
-                }
-                VerifyResult::Invalid(reason) => {
-                    eprintln!(
-                        "WARNING: Signature verification failed for {}: {}",
-                        source, reason
-                    );
-                    if self.policy == VerifyPolicy::Strict {
-                        eprintln!("Bundle dropped due to strict verification policy.");
-                        return Ok(());
-                    }
-                }
-                VerifyResult::Unsigned => {
-                    if self.policy == VerifyPolicy::Strict {
-                        eprintln!(
-                            "WARNING: Unsigned bundle received from {}. Dropped due to strict verification policy.",
-                            source
-                        );
-                        return Ok(());
-                    } else if self.verbose {
-                        eprintln!("Received unsigned bundle from {}", source);
-                    }
-                }
-            }
+        if self.verify_incoming(&data, &source, &mut std::io::stderr())
+            == dtnpm::CliVerifyOutcome::Drop
+        {
+            return Ok(());
         }
 
         let ext = detect_extension(&payload);
@@ -627,5 +619,71 @@ mod tests {
         let traversal_bundle_id = "../../../../etc/passwd";
         let safe_traversal = traversal_bundle_id.replace(['/', '\\'], "_");
         assert_eq!(safe_traversal, ".._.._.._.._etc_passwd");
+    }
+
+    fn make_files_service(policy: VerifyPolicy, verbose: bool) -> FilesService {
+        FilesService {
+            sink: OnceCell::new(),
+            verbose,
+            dir: PathBuf::from("."),
+            keystore: KeyStore::empty(),
+            policy,
+            metadata: false,
+            max_size_bytes: 100 * 1024 * 1024,
+        }
+    }
+
+    #[test]
+    fn test_verify_policy_unsigned_behavior() -> anyhow::Result<()> {
+        use hardy_bpv7::builder::Builder;
+        use hardy_bpv7::creation_timestamp::CreationTimestamp;
+        use std::time::Duration;
+
+        let args = Args::try_parse_from(["dtnfiles", "out_dir"])?;
+        assert_eq!(args.verify_policy, VerifyPolicy::Warn);
+
+        let source: Eid = "dtn://node1/sender".parse()?;
+        let dest: Eid = "dtn://node2/files".parse()?;
+        let (_, unsigned) = Builder::new(source.clone(), dest)
+            .with_payload(b"file-content".to_vec().into())
+            .with_lifetime(Duration::from_secs(60))
+            .build(CreationTimestamp::now())
+            .map_err(|e| anyhow::anyhow!("failed to build bundle: {e}"))?;
+
+        // Warn emits WARNING unconditionally even when verbose = false.
+        let mut buf = Vec::new();
+        let warn_svc = make_files_service(VerifyPolicy::Warn, false);
+        assert_eq!(
+            warn_svc.verify_incoming(&unsigned, &source, &mut buf),
+            dtnpm::CliVerifyOutcome::Accept {
+                signature_valid: false
+            }
+        );
+        assert_eq!(
+            String::from_utf8(buf)?,
+            format!("WARNING: Unsigned bundle received from {source}\n")
+        );
+
+        // Ignore stays silent.
+        let mut buf = Vec::new();
+        let ignore_svc = make_files_service(VerifyPolicy::Ignore, false);
+        assert_eq!(
+            ignore_svc.verify_incoming(&unsigned, &source, &mut buf),
+            dtnpm::CliVerifyOutcome::Accept {
+                signature_valid: false
+            }
+        );
+        assert!(buf.is_empty());
+
+        // Strict rejects unsigned bundles.
+        let mut buf = Vec::new();
+        let strict_svc = make_files_service(VerifyPolicy::Strict, false);
+        assert_eq!(
+            strict_svc.verify_incoming(&unsigned, &source, &mut buf),
+            dtnpm::CliVerifyOutcome::Drop
+        );
+        assert!(String::from_utf8(buf)?.contains("WARNING: Unsigned bundle received from"));
+
+        Ok(())
     }
 }

@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use clap::Parser;
-use dtnpm_core::cli_security::{KeyStore, VerifyPolicy, VerifyResult, load_key, verify_bundle};
+use dtnpm_core::cli_security::{KeyStore, VerifyPolicy, load_key};
 use dtnpm_core::{NoopSenderCla, normalize_eid, resolve_grpc_port};
 use hardy_bpa::async_trait;
 use hardy_bpa::bpa::BpaRegistration;
@@ -98,6 +98,22 @@ struct BibService {
 }
 
 impl BibService {
+    fn verify_incoming(
+        &self,
+        data: &[u8],
+        source: &Eid,
+        err_out: &mut impl std::io::Write,
+    ) -> dtnpm::CliVerifyOutcome {
+        dtnpm::verify_cli_bundle_with_writer(
+            data,
+            source,
+            &self.keystore,
+            self.policy,
+            self.verbose,
+            err_out,
+        )
+    }
+
     fn parse_bibe_pdu(&self, payload_data: &[u8]) -> Result<Vec<u8>, anyhow::Error> {
         let (inner_bundle_bytes, _) =
             hardy_cbor::decode::parse_array(payload_data, |arr, _, _| {
@@ -266,42 +282,14 @@ impl BpaService for BibService {
         }
 
         // 3. Verify original signature of the inner bundle
-        let mut is_signature_valid = false;
-        if self.policy != VerifyPolicy::Ignore {
-            let res = verify_bundle(&inner_bundle_bytes, &self.keystore);
-            match res {
-                VerifyResult::Valid => {
-                    is_signature_valid = true;
-                    if self.verbose {
-                        eprintln!(
-                            "Signature verified successfully for inner bundle from {}.",
-                            inner_source
-                        );
-                    }
-                }
-                VerifyResult::Invalid(reason) => {
-                    eprintln!(
-                        "WARNING: Signature verification failed for inner bundle from {}: {}",
-                        inner_source, reason
-                    );
-                    if self.policy == VerifyPolicy::Strict {
-                        eprintln!("Inner bundle dropped due to strict verification policy.");
-                        return Ok(());
-                    }
-                }
-                VerifyResult::Unsigned => {
-                    if self.policy == VerifyPolicy::Strict {
-                        eprintln!(
-                            "WARNING: Unsigned inner bundle received from {}. Dropped due to strict verification policy.",
-                            inner_source
-                        );
-                        return Ok(());
-                    } else if self.verbose {
-                        eprintln!("Inner bundle from {} is unsigned.", inner_source);
-                    }
-                }
-            }
-        }
+        let is_signature_valid = match self.verify_incoming(
+            &inner_bundle_bytes,
+            &inner_source,
+            &mut std::io::stderr(),
+        ) {
+            dtnpm::CliVerifyOutcome::Accept { signature_valid } => signature_valid,
+            dtnpm::CliVerifyOutcome::Drop => return Ok(()),
+        };
 
         // 4. Resolve EID Aliases / Rewriting
         let (rewritten_dest, eid_was_rewritten) = match self.rewrite_eid(&inner_dest) {
@@ -722,5 +710,96 @@ mod tests {
         let other_ipn: Eid = "ipn:10.42".parse().unwrap();
         assert!(is_local_destination(&same_ipn, &local_ipn));
         assert!(!is_local_destination(&other_ipn, &local_ipn));
+    }
+
+    fn make_bib_service(
+        policy: VerifyPolicy,
+        verbose: bool,
+        keystore: KeyStore,
+        local_node_eid: Eid,
+    ) -> BibService {
+        BibService {
+            service_sink: OnceCell::new(),
+            sender_cla: Arc::new(NoopSenderCla::default()),
+            local_node_eid,
+            alias_mappings: vec![],
+            no_transit: false,
+            keystore,
+            policy,
+            verbose,
+            sign_key: None,
+            sign_key_file: None,
+            security_source: None,
+        }
+    }
+
+    #[test]
+    fn test_verify_policy_unsigned_and_valid_behavior() -> anyhow::Result<()> {
+        use hardy_bpv7::creation_timestamp::CreationTimestamp;
+        use std::time::Duration;
+
+        let args = Args::try_parse_from(["dtnbib"])?;
+        assert_eq!(args.verify_policy, VerifyPolicy::Warn);
+
+        let local: Eid = "dtn://node2/".parse()?;
+        let source: Eid = "dtn://node1/sender".parse()?;
+        let dest: Eid = "dtn://node2/incoming".parse()?;
+        let (_, unsigned) = Builder::new(source.clone(), dest)
+            .with_payload(b"inner-bibe".to_vec().into())
+            .with_lifetime(Duration::from_secs(60))
+            .build(CreationTimestamp::now())
+            .map_err(|e| anyhow::anyhow!("failed to build bundle: {e}"))?;
+
+        let secret = "bib-test-secret";
+        let key_mat = load_key(Some(secret), None)?;
+        let (_, signed) = dtnpm_core::cli_security::sign_bundle(&unsigned, &key_mat, None)?;
+        let mut ks = KeyStore::empty();
+        ks.add_key("dtn://node1/*", secret.as_bytes());
+
+        // Warn emits WARNING unconditionally even when verbose = false.
+        let mut buf = Vec::new();
+        let warn_svc = make_bib_service(VerifyPolicy::Warn, false, ks.clone(), local.clone());
+        assert_eq!(
+            warn_svc.verify_incoming(&unsigned, &source, &mut buf),
+            dtnpm::CliVerifyOutcome::Accept {
+                signature_valid: false
+            }
+        );
+        assert_eq!(
+            String::from_utf8(buf)?,
+            format!("WARNING: Unsigned bundle received from {source}\n")
+        );
+
+        // Valid signed bundle reports signature_valid = true (needed for re-signing on alias rewrite).
+        let mut buf = Vec::new();
+        assert_eq!(
+            warn_svc.verify_incoming(&signed, &source, &mut buf),
+            dtnpm::CliVerifyOutcome::Accept {
+                signature_valid: true
+            }
+        );
+        assert!(buf.is_empty());
+
+        // Ignore stays silent and does not claim signature_valid.
+        let mut buf = Vec::new();
+        let ignore_svc = make_bib_service(VerifyPolicy::Ignore, false, ks.clone(), local.clone());
+        assert_eq!(
+            ignore_svc.verify_incoming(&unsigned, &source, &mut buf),
+            dtnpm::CliVerifyOutcome::Accept {
+                signature_valid: false
+            }
+        );
+        assert!(buf.is_empty());
+
+        // Strict fails closed on unsigned bundles.
+        let mut buf = Vec::new();
+        let strict_svc = make_bib_service(VerifyPolicy::Strict, false, ks, local);
+        assert_eq!(
+            strict_svc.verify_incoming(&unsigned, &source, &mut buf),
+            dtnpm::CliVerifyOutcome::Drop
+        );
+        assert!(String::from_utf8(buf)?.contains("WARNING: Unsigned bundle received from"));
+
+        Ok(())
     }
 }

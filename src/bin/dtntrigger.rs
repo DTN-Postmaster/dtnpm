@@ -1,5 +1,5 @@
 use clap::Parser;
-use dtnpm_core::cli_security::{KeyStore, VerifyPolicy, VerifyResult, load_key, verify_bundle};
+use dtnpm_core::cli_security::{KeyStore, VerifyPolicy, load_key};
 use dtnpm_core::resolve_grpc_port;
 use hardy_bpa::async_trait;
 use hardy_bpa::bpa::BpaRegistration;
@@ -82,6 +82,24 @@ struct TriggerApp {
     policy: VerifyPolicy,
     shutting_down: std::sync::atomic::AtomicBool,
     exec_semaphore: Arc<tokio::sync::Semaphore>,
+}
+
+impl TriggerApp {
+    fn verify_incoming(
+        &self,
+        data: &[u8],
+        source: &Eid,
+        err_out: &mut impl std::io::Write,
+    ) -> dtnpm::CliVerifyOutcome {
+        dtnpm::verify_cli_bundle_with_writer(
+            data,
+            source,
+            &self.keystore,
+            self.policy,
+            self.verbose,
+            err_out,
+        )
+    }
 }
 
 #[derive(Debug, Default)]
@@ -277,36 +295,10 @@ impl BpaService for TriggerApp {
             ),
         };
 
-        if self.policy != VerifyPolicy::Ignore {
-            let res = verify_bundle(&data, &self.keystore);
-            match res {
-                VerifyResult::Valid => {
-                    if self.verbose {
-                        eprintln!("Signature verified successfully for source {}", source);
-                    }
-                }
-                VerifyResult::Invalid(reason) => {
-                    eprintln!(
-                        "WARNING: Signature verification failed for {}: {}",
-                        source, reason
-                    );
-                    if self.policy == VerifyPolicy::Strict {
-                        eprintln!("Bundle dropped due to strict verification policy.");
-                        return Ok(());
-                    }
-                }
-                VerifyResult::Unsigned => {
-                    if self.policy == VerifyPolicy::Strict {
-                        eprintln!(
-                            "WARNING: Unsigned bundle received from {}. Dropped due to strict verification policy.",
-                            source
-                        );
-                        return Ok(());
-                    } else if self.verbose {
-                        eprintln!("Received unsigned bundle from {}", source);
-                    }
-                }
-            }
+        if self.verify_incoming(&data, &source, &mut std::io::stderr())
+            == dtnpm::CliVerifyOutcome::Drop
+        {
+            return Ok(());
         }
 
         if self.verbose {
@@ -573,6 +565,77 @@ mod tests {
             recorded,
             "dtn://stata/client|dtn://statc/,dtn://statb/|35054|8|/tmp/test.sock|/etc/dtnpm/token.secret"
         );
+        Ok(())
+    }
+
+    fn make_trigger_app(policy: VerifyPolicy, verbose: bool) -> TriggerApp {
+        TriggerApp {
+            sink: OnceCell::new(),
+            local_eid: OnceCell::new(),
+            grpc_port: "50051".to_string(),
+            socket: None,
+            token_file: None,
+            verbose,
+            print: false,
+            command: "echo".to_string(),
+            keystore: KeyStore::empty(),
+            policy,
+            shutting_down: std::sync::atomic::AtomicBool::new(false),
+            exec_semaphore: Arc::new(tokio::sync::Semaphore::new(8)),
+        }
+    }
+
+    #[test]
+    fn test_verify_policy_unsigned_behavior() -> anyhow::Result<()> {
+        use hardy_bpv7::builder::Builder;
+        use hardy_bpv7::creation_timestamp::CreationTimestamp;
+        use std::time::Duration;
+
+        let args = Args::try_parse_from(["dtntrigger", "-e", "incoming"])?;
+        assert_eq!(args.verify_policy, VerifyPolicy::Warn);
+
+        let source: Eid = "dtn://node1/sender".parse()?;
+        let dest: Eid = "dtn://node2/incoming".parse()?;
+        let (_, unsigned) = Builder::new(source.clone(), dest)
+            .with_payload(b"trigger".to_vec().into())
+            .with_lifetime(Duration::from_secs(60))
+            .build(CreationTimestamp::now())
+            .map_err(|e| anyhow::anyhow!("failed to build bundle: {e}"))?;
+
+        // Warn emits WARNING unconditionally even when verbose = false.
+        let mut buf = Vec::new();
+        let warn_app = make_trigger_app(VerifyPolicy::Warn, false);
+        assert_eq!(
+            warn_app.verify_incoming(&unsigned, &source, &mut buf),
+            dtnpm::CliVerifyOutcome::Accept {
+                signature_valid: false
+            }
+        );
+        assert_eq!(
+            String::from_utf8(buf)?,
+            format!("WARNING: Unsigned bundle received from {source}\n")
+        );
+
+        // Ignore stays silent.
+        let mut buf = Vec::new();
+        let ignore_app = make_trigger_app(VerifyPolicy::Ignore, false);
+        assert_eq!(
+            ignore_app.verify_incoming(&unsigned, &source, &mut buf),
+            dtnpm::CliVerifyOutcome::Accept {
+                signature_valid: false
+            }
+        );
+        assert!(buf.is_empty());
+
+        // Strict rejects unsigned bundles.
+        let mut buf = Vec::new();
+        let strict_app = make_trigger_app(VerifyPolicy::Strict, false);
+        assert_eq!(
+            strict_app.verify_incoming(&unsigned, &source, &mut buf),
+            dtnpm::CliVerifyOutcome::Drop
+        );
+        assert!(String::from_utf8(buf)?.contains("WARNING: Unsigned bundle received from"));
+
         Ok(())
     }
 }

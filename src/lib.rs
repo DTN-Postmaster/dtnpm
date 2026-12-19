@@ -73,9 +73,157 @@ pub fn resolve_bearer_token(
     Ok(None)
 }
 
+/// Outcome of applying a CLI [`VerifyPolicy`](crate::cli_security::VerifyPolicy) to an incoming bundle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CliVerifyOutcome {
+    /// Bundle is accepted for further processing (`Ignore`, `Warn`, or verified `Valid` under `Strict`).
+    Accept {
+        /// `true` iff BPSec verification ran and succeeded (`VerifyResult::Valid`).
+        signature_valid: bool,
+    },
+    /// Bundle must be dropped (rejected under `VerifyPolicy::Strict`).
+    Drop,
+}
+
+fn evaluate_cli_verify(
+    data: &[u8],
+    source: &hardy_bpv7::eid::Eid,
+    keystore: &crate::cli_security::KeyStore,
+    policy: crate::cli_security::VerifyPolicy,
+    verbose: bool,
+) -> (CliVerifyOutcome, Option<String>) {
+    use crate::cli_security::{VerifyPolicy, VerifyResult, verify_bundle};
+
+    if policy == VerifyPolicy::Ignore {
+        return (
+            CliVerifyOutcome::Accept {
+                signature_valid: false,
+            },
+            None,
+        );
+    }
+
+    match (policy, verify_bundle(data, keystore)) {
+        (_, VerifyResult::Valid) => (
+            CliVerifyOutcome::Accept {
+                signature_valid: true,
+            },
+            verbose.then(|| format!("Signature verified successfully for source {source}\n")),
+        ),
+        (VerifyPolicy::Strict, VerifyResult::Invalid(reason)) => (
+            CliVerifyOutcome::Drop,
+            Some(format!(
+                "WARNING: Signature verification failed for {source}: {reason}\nBundle dropped due to strict verification policy.\n"
+            )),
+        ),
+        (VerifyPolicy::Warn, VerifyResult::Invalid(reason)) => (
+            CliVerifyOutcome::Accept {
+                signature_valid: false,
+            },
+            Some(format!(
+                "WARNING: Signature verification failed for {source}: {reason}\n"
+            )),
+        ),
+        (VerifyPolicy::Strict, VerifyResult::Unsigned) => (
+            CliVerifyOutcome::Drop,
+            Some(format!(
+                "WARNING: Unsigned bundle received from {source}. Dropped due to strict verification policy.\n"
+            )),
+        ),
+        (VerifyPolicy::Warn, VerifyResult::Unsigned) => (
+            CliVerifyOutcome::Accept {
+                signature_valid: false,
+            },
+            Some(format!("WARNING: Unsigned bundle received from {source}\n")),
+        ),
+        (VerifyPolicy::Ignore, _) => (
+            CliVerifyOutcome::Accept {
+                signature_valid: false,
+            },
+            None,
+        ),
+    }
+}
+
+/// Evaluates an incoming bundle against `policy` and `keystore`, writing any
+/// verification warnings/diagnostics to `err_out` (typically `std::io::stderr()`).
+///
+/// Policy semantics (ADR 0007):
+/// - [`VerifyPolicy::Ignore`](crate::cli_security::VerifyPolicy::Ignore): skips verification and emits no output.
+/// - [`VerifyPolicy::Warn`](crate::cli_security::VerifyPolicy::Warn): unconditionally emits a `WARNING:` line
+///   for `Unsigned` and `Invalid` (including missing-key and parse errors) regardless of `verbose`,
+///   and accepts the bundle.
+/// - [`VerifyPolicy::Strict`](crate::cli_security::VerifyPolicy::Strict): fails closed by dropping `Unsigned`
+///   and `Invalid` bundles (emitting a `WARNING:` line), accepting only `VerifyResult::Valid`.
+pub fn verify_cli_bundle_with_writer(
+    data: &[u8],
+    source: &hardy_bpv7::eid::Eid,
+    keystore: &crate::cli_security::KeyStore,
+    policy: crate::cli_security::VerifyPolicy,
+    verbose: bool,
+    err_out: &mut impl std::io::Write,
+) -> CliVerifyOutcome {
+    let (outcome, message) = evaluate_cli_verify(data, source, keystore, policy, verbose);
+    if let Some(msg) = message {
+        let _ = err_out.write_all(msg.as_bytes());
+    }
+    outcome
+}
+
+/// Convenience wrapper around [`verify_cli_bundle_with_writer`] writing to `stderr`.
+pub fn verify_cli_bundle(
+    data: &[u8],
+    source: &hardy_bpv7::eid::Eid,
+    keystore: &crate::cli_security::KeyStore,
+    policy: crate::cli_security::VerifyPolicy,
+    verbose: bool,
+) -> CliVerifyOutcome {
+    verify_cli_bundle_with_writer(
+        data,
+        source,
+        keystore,
+        policy,
+        verbose,
+        &mut std::io::stderr(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
-    use super::resolve_bearer_token;
+    use super::{CliVerifyOutcome, resolve_bearer_token, verify_cli_bundle_with_writer};
+    use crate::cli_security::{KeyStore, VerifyPolicy, load_key, sign_bundle};
+    use hardy_bpv7::builder::Builder;
+    use hardy_bpv7::creation_timestamp::CreationTimestamp;
+    use hardy_bpv7::eid::Eid;
+    use std::time::Duration;
+
+    fn build_test_bundles() -> anyhow::Result<(Eid, Vec<u8>, Vec<u8>, KeyStore, KeyStore)> {
+        let source: Eid = "dtn://node1/service".parse()?;
+        let destination: Eid = "dtn://node2/service".parse()?;
+        let (_, unsigned_raw) = Builder::new(source.clone(), destination)
+            .with_payload(b"hello bpsec".to_vec().into())
+            .with_lifetime(Duration::from_secs(3600))
+            .build(CreationTimestamp::now())
+            .map_err(|e| anyhow::anyhow!("failed to build test bundle: {e}"))?;
+
+        let secret = "test-bpsec-secret";
+        let key_mat = load_key(Some(secret), None)?;
+        let (_, signed_raw) = sign_bundle(&unsigned_raw, &key_mat, None)?;
+
+        let mut matching_ks = KeyStore::empty();
+        matching_ks.add_key("dtn://node1/*", secret.as_bytes());
+
+        let mut wrong_ks = KeyStore::empty();
+        wrong_ks.add_key("dtn://node1/*", b"wrong-secret");
+
+        Ok((
+            source,
+            unsigned_raw.into_vec(),
+            signed_raw,
+            matching_ks,
+            wrong_ks,
+        ))
+    }
 
     #[test]
     fn test_resolve_bearer_token_prefers_inline_else_reads_file() {
@@ -93,5 +241,305 @@ mod tests {
         let empty_path = dir.path().join("empty");
         std::fs::write(&empty_path, "   \n").unwrap();
         assert!(resolve_bearer_token(None, Some(&empty_path)).is_err());
+    }
+
+    #[test]
+    fn test_cli_verify_warn_unconditionally_warns_for_unsigned_invalid_and_missing_key()
+    -> anyhow::Result<()> {
+        let (source, unsigned, signed, matching_ks, wrong_ks) = build_test_bundles()?;
+        let empty_ks = KeyStore::empty();
+
+        // Unsigned under Warn with verbose = false MUST emit WARNING unconditionally.
+        let mut buf = Vec::new();
+        let outcome = verify_cli_bundle_with_writer(
+            &unsigned,
+            &source,
+            &matching_ks,
+            VerifyPolicy::Warn,
+            false,
+            &mut buf,
+        );
+        assert_eq!(
+            outcome,
+            CliVerifyOutcome::Accept {
+                signature_valid: false
+            }
+        );
+        let msg = String::from_utf8(buf)?;
+        assert_eq!(
+            msg,
+            format!("WARNING: Unsigned bundle received from {source}\n")
+        );
+
+        // Unsigned under Warn with verbose = true also emits the same WARNING.
+        let mut buf = Vec::new();
+        let outcome = verify_cli_bundle_with_writer(
+            &unsigned,
+            &source,
+            &matching_ks,
+            VerifyPolicy::Warn,
+            true,
+            &mut buf,
+        );
+        assert_eq!(
+            outcome,
+            CliVerifyOutcome::Accept {
+                signature_valid: false
+            }
+        );
+        assert_eq!(
+            String::from_utf8(buf)?,
+            format!("WARNING: Unsigned bundle received from {source}\n")
+        );
+
+        // Invalid signature (wrong key) under Warn with verbose = false MUST warn unconditionally.
+        let mut buf = Vec::new();
+        let outcome = verify_cli_bundle_with_writer(
+            &signed,
+            &source,
+            &wrong_ks,
+            VerifyPolicy::Warn,
+            false,
+            &mut buf,
+        );
+        assert_eq!(
+            outcome,
+            CliVerifyOutcome::Accept {
+                signature_valid: false
+            }
+        );
+        let msg = String::from_utf8(buf)?;
+        assert!(
+            msg.starts_with(&format!(
+                "WARNING: Signature verification failed for {source}: "
+            )),
+            "unexpected invalid warning: {msg}"
+        );
+
+        // Missing key (empty keystore) under Warn with verbose = false MUST warn unconditionally.
+        let mut buf = Vec::new();
+        let outcome = verify_cli_bundle_with_writer(
+            &signed,
+            &source,
+            &empty_ks,
+            VerifyPolicy::Warn,
+            false,
+            &mut buf,
+        );
+        assert_eq!(
+            outcome,
+            CliVerifyOutcome::Accept {
+                signature_valid: false
+            }
+        );
+        let msg = String::from_utf8(buf)?;
+        assert!(
+            msg.contains("WARNING: Signature verification failed") && msg.contains("Missing key"),
+            "unexpected missing-key warning: {msg}"
+        );
+
+        // Malformed CBOR under Warn with verbose = false MUST warn unconditionally.
+        let mut buf = Vec::new();
+        let outcome = verify_cli_bundle_with_writer(
+            b"not-valid-cbor",
+            &source,
+            &matching_ks,
+            VerifyPolicy::Warn,
+            false,
+            &mut buf,
+        );
+        assert_eq!(
+            outcome,
+            CliVerifyOutcome::Accept {
+                signature_valid: false
+            }
+        );
+        let msg = String::from_utf8(buf)?;
+        assert!(
+            msg.starts_with(&format!(
+                "WARNING: Signature verification failed for {source}: "
+            )),
+            "unexpected malformed warning: {msg}"
+        );
+
+        // Valid signature under Warn with verbose = false is silent; verbose = true logs success.
+        let mut buf = Vec::new();
+        let outcome = verify_cli_bundle_with_writer(
+            &signed,
+            &source,
+            &matching_ks,
+            VerifyPolicy::Warn,
+            false,
+            &mut buf,
+        );
+        assert_eq!(
+            outcome,
+            CliVerifyOutcome::Accept {
+                signature_valid: true
+            }
+        );
+        assert!(buf.is_empty());
+
+        let mut buf = Vec::new();
+        let outcome = verify_cli_bundle_with_writer(
+            &signed,
+            &source,
+            &matching_ks,
+            VerifyPolicy::Warn,
+            true,
+            &mut buf,
+        );
+        assert_eq!(
+            outcome,
+            CliVerifyOutcome::Accept {
+                signature_valid: true
+            }
+        );
+        assert_eq!(
+            String::from_utf8(buf)?,
+            format!("Signature verified successfully for source {source}\n")
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_cli_verify_ignore_stays_silent() -> anyhow::Result<()> {
+        let (source, unsigned, signed, matching_ks, wrong_ks) = build_test_bundles()?;
+        let empty_ks = KeyStore::empty();
+
+        for verbose in [false, true] {
+            for (data, ks) in [
+                (unsigned.as_slice(), &matching_ks),
+                (signed.as_slice(), &wrong_ks),
+                (signed.as_slice(), &empty_ks),
+                (signed.as_slice(), &matching_ks),
+                (b"not-valid-cbor".as_slice(), &empty_ks),
+            ] {
+                let mut buf = Vec::new();
+                let outcome = verify_cli_bundle_with_writer(
+                    data,
+                    &source,
+                    ks,
+                    VerifyPolicy::Ignore,
+                    verbose,
+                    &mut buf,
+                );
+                assert_eq!(
+                    outcome,
+                    CliVerifyOutcome::Accept {
+                        signature_valid: false
+                    }
+                );
+                assert!(buf.is_empty(), "Ignore policy must remain silent");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_cli_verify_strict_fails_closed() -> anyhow::Result<()> {
+        let (source, unsigned, signed, matching_ks, wrong_ks) = build_test_bundles()?;
+        let empty_ks = KeyStore::empty();
+
+        // Unsigned -> Drop
+        let mut buf = Vec::new();
+        let outcome = verify_cli_bundle_with_writer(
+            &unsigned,
+            &source,
+            &matching_ks,
+            VerifyPolicy::Strict,
+            false,
+            &mut buf,
+        );
+        assert_eq!(outcome, CliVerifyOutcome::Drop);
+        let msg = String::from_utf8(buf)?;
+        assert!(msg.contains(&format!("WARNING: Unsigned bundle received from {source}.")));
+        assert!(msg.contains("strict verification policy"));
+
+        // Invalid signature (wrong key) -> Drop
+        let mut buf = Vec::new();
+        let outcome = verify_cli_bundle_with_writer(
+            &signed,
+            &source,
+            &wrong_ks,
+            VerifyPolicy::Strict,
+            false,
+            &mut buf,
+        );
+        assert_eq!(outcome, CliVerifyOutcome::Drop);
+        let msg = String::from_utf8(buf)?;
+        assert!(msg.contains("WARNING: Signature verification failed"));
+        assert!(msg.contains("strict verification policy"));
+
+        // Missing key -> Drop
+        let mut buf = Vec::new();
+        let outcome = verify_cli_bundle_with_writer(
+            &signed,
+            &source,
+            &empty_ks,
+            VerifyPolicy::Strict,
+            false,
+            &mut buf,
+        );
+        assert_eq!(outcome, CliVerifyOutcome::Drop);
+        let msg = String::from_utf8(buf)?;
+        assert!(msg.contains("WARNING: Signature verification failed"));
+        assert!(msg.contains("Missing key"));
+
+        // Malformed CBOR -> Drop
+        let mut buf = Vec::new();
+        let outcome = verify_cli_bundle_with_writer(
+            b"not-valid-cbor",
+            &source,
+            &matching_ks,
+            VerifyPolicy::Strict,
+            false,
+            &mut buf,
+        );
+        assert_eq!(outcome, CliVerifyOutcome::Drop);
+        let msg = String::from_utf8(buf)?;
+        assert!(msg.contains("WARNING: Signature verification failed"));
+        assert!(msg.contains("strict verification policy"));
+
+        // Valid signature -> Accept (silent when verbose = false, logs when verbose = true)
+        let mut buf = Vec::new();
+        let outcome = verify_cli_bundle_with_writer(
+            &signed,
+            &source,
+            &matching_ks,
+            VerifyPolicy::Strict,
+            false,
+            &mut buf,
+        );
+        assert_eq!(
+            outcome,
+            CliVerifyOutcome::Accept {
+                signature_valid: true
+            }
+        );
+        assert!(buf.is_empty());
+
+        let mut buf = Vec::new();
+        let outcome = verify_cli_bundle_with_writer(
+            &signed,
+            &source,
+            &matching_ks,
+            VerifyPolicy::Strict,
+            true,
+            &mut buf,
+        );
+        assert_eq!(
+            outcome,
+            CliVerifyOutcome::Accept {
+                signature_valid: true
+            }
+        );
+        assert_eq!(
+            String::from_utf8(buf)?,
+            format!("Signature verified successfully for source {source}\n")
+        );
+
+        Ok(())
     }
 }

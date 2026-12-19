@@ -1,5 +1,5 @@
 use clap::Parser;
-use dtnpm_core::cli_security::{KeyStore, VerifyPolicy, VerifyResult, load_key, verify_bundle};
+use dtnpm_core::cli_security::{KeyStore, VerifyPolicy, load_key};
 use dtnpm_core::resolve_grpc_port;
 use hardy_bpa::async_trait;
 use hardy_bpa::bpa::BpaRegistration;
@@ -65,6 +65,24 @@ struct PrintService {
     policy: VerifyPolicy,
 }
 
+impl PrintService {
+    fn verify_incoming(
+        &self,
+        data: &[u8],
+        source: &Eid,
+        err_out: &mut impl std::io::Write,
+    ) -> dtnpm::CliVerifyOutcome {
+        dtnpm::verify_cli_bundle_with_writer(
+            data,
+            source,
+            &self.keystore,
+            self.policy,
+            self.verbose,
+            err_out,
+        )
+    }
+}
+
 #[async_trait]
 impl BpaService for PrintService {
     async fn on_register(&self, source: &Eid, sink: Box<dyn ServiceSink>) {
@@ -113,36 +131,10 @@ impl BpaService for PrintService {
             ),
         };
 
-        if self.policy != VerifyPolicy::Ignore {
-            let res = verify_bundle(&data, &self.keystore);
-            match res {
-                VerifyResult::Valid => {
-                    if self.verbose {
-                        eprintln!("Signature verified successfully for source {}", source);
-                    }
-                }
-                VerifyResult::Invalid(reason) => {
-                    eprintln!(
-                        "WARNING: Signature verification failed for {}: {}",
-                        source, reason
-                    );
-                    if self.policy == VerifyPolicy::Strict {
-                        eprintln!("Bundle dropped due to strict verification policy.");
-                        return Ok(());
-                    }
-                }
-                VerifyResult::Unsigned => {
-                    if self.policy == VerifyPolicy::Strict {
-                        eprintln!(
-                            "WARNING: Unsigned bundle received from {}. Dropped due to strict verification policy.",
-                            source
-                        );
-                        return Ok(());
-                    } else if self.verbose {
-                        eprintln!("Received unsigned bundle from {}", source);
-                    }
-                }
-            }
+        if self.verify_incoming(&data, &source, &mut std::io::stderr())
+            == dtnpm::CliVerifyOutcome::Drop
+        {
+            return Ok(());
         }
 
         let remaining_copies = routing_ext.as_ref().and_then(|ext| {
@@ -273,5 +265,82 @@ async fn main() -> anyhow::Result<()> {
         _ = disconnected.notified() => {
             anyhow::bail!("Service unregistered by remote BPA");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hardy_bpv7::builder::Builder;
+    use hardy_bpv7::creation_timestamp::CreationTimestamp;
+    use std::time::Duration;
+
+    fn make_service(policy: VerifyPolicy, verbose: bool) -> PrintService {
+        PrintService {
+            sink: OnceCell::new(),
+            disconnected: Arc::new(tokio::sync::Notify::new()),
+            verbose,
+            keystore: KeyStore::empty(),
+            policy,
+        }
+    }
+
+    fn build_unsigned_bundle() -> anyhow::Result<(Eid, Vec<u8>)> {
+        let source: Eid = "dtn://node1/sender".parse()?;
+        let dest: Eid = "dtn://node2/incoming".parse()?;
+        let (_, raw) = Builder::new(source.clone(), dest)
+            .with_payload(b"hello".to_vec().into())
+            .with_lifetime(Duration::from_secs(60))
+            .build(CreationTimestamp::now())
+            .map_err(|e| anyhow::anyhow!("failed to build bundle: {e}"))?;
+        Ok((source, raw.into_vec()))
+    }
+
+    #[test]
+    fn test_default_verify_policy_is_warn() -> anyhow::Result<()> {
+        let args = Args::try_parse_from(["dtnprint"])?;
+        assert_eq!(args.verify_policy, VerifyPolicy::Warn);
+        Ok(())
+    }
+
+    #[test]
+    fn test_verify_policy_unsigned_behavior() -> anyhow::Result<()> {
+        let (source, unsigned) = build_unsigned_bundle()?;
+
+        // Warn emits WARNING unconditionally even when verbose = false.
+        let mut buf = Vec::new();
+        let warn_svc = make_service(VerifyPolicy::Warn, false);
+        assert_eq!(
+            warn_svc.verify_incoming(&unsigned, &source, &mut buf),
+            dtnpm::CliVerifyOutcome::Accept {
+                signature_valid: false
+            }
+        );
+        assert_eq!(
+            String::from_utf8(buf)?,
+            format!("WARNING: Unsigned bundle received from {source}\n")
+        );
+
+        // Ignore remains silent.
+        let mut buf = Vec::new();
+        let ignore_svc = make_service(VerifyPolicy::Ignore, false);
+        assert_eq!(
+            ignore_svc.verify_incoming(&unsigned, &source, &mut buf),
+            dtnpm::CliVerifyOutcome::Accept {
+                signature_valid: false
+            }
+        );
+        assert!(buf.is_empty());
+
+        // Strict fails closed.
+        let mut buf = Vec::new();
+        let strict_svc = make_service(VerifyPolicy::Strict, false);
+        assert_eq!(
+            strict_svc.verify_incoming(&unsigned, &source, &mut buf),
+            dtnpm::CliVerifyOutcome::Drop
+        );
+        assert!(String::from_utf8(buf)?.contains("WARNING: Unsigned bundle received from"));
+
+        Ok(())
     }
 }

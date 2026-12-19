@@ -1,6 +1,6 @@
 use bytes::Bytes;
 use clap::Parser;
-use dtnpm_core::cli_security::{KeyStore, VerifyPolicy, VerifyResult, load_key, verify_bundle};
+use dtnpm_core::cli_security::{KeyStore, VerifyPolicy, load_key};
 use dtnpm_core::resolve_grpc_port;
 use hardy_bpa::async_trait;
 use hardy_bpa::bpa::BpaRegistration;
@@ -162,6 +162,22 @@ struct PingApp {
 }
 
 impl PingApp {
+    fn verify_incoming(
+        &self,
+        data: &[u8],
+        source: &Eid,
+        err_out: &mut impl std::io::Write,
+    ) -> dtnpm::CliVerifyOutcome {
+        dtnpm::verify_cli_bundle_with_writer(
+            data,
+            source,
+            &self.keystore,
+            self.policy,
+            self.verbose,
+            err_out,
+        )
+    }
+
     fn print_path(&self, seq_no: u32) {
         let hops = {
             let mut s = self
@@ -260,36 +276,10 @@ impl BpaService for PingApp {
             Err(_) => (Eid::Null, data.to_vec(), None),
         };
 
-        if self.policy != VerifyPolicy::Ignore {
-            let res = verify_bundle(&data, &self.keystore);
-            match res {
-                VerifyResult::Valid => {
-                    if self.verbose {
-                        eprintln!("Signature verified successfully for source {}", source);
-                    }
-                }
-                VerifyResult::Invalid(reason) => {
-                    eprintln!(
-                        "WARNING: Signature verification failed for {}: {}",
-                        source, reason
-                    );
-                    if self.policy == VerifyPolicy::Strict {
-                        eprintln!("Ping response dropped due to strict verification policy.");
-                        return Ok(());
-                    }
-                }
-                VerifyResult::Unsigned => {
-                    if self.policy == VerifyPolicy::Strict {
-                        eprintln!(
-                            "WARNING: Unsigned ping response received from {}. Dropped due to strict verification policy.",
-                            source
-                        );
-                        return Ok(());
-                    } else if self.verbose {
-                        eprintln!("Received unsigned ping response from {}", source);
-                    }
-                }
-            }
+        if self.verify_incoming(&data, &source, &mut std::io::stderr())
+            == dtnpm::CliVerifyOutcome::Drop
+        {
+            return Ok(());
         }
 
         if source != self.destination {
@@ -1114,5 +1104,82 @@ mod tests {
             format_treb_trace(&treb).as_deref(),
             Some("dtn://statd/ -> dtn://statc/ -> dtn://statb/")
         );
+    }
+
+    fn make_ping_app(policy: VerifyPolicy, verbose: bool, destination: Eid) -> PingApp {
+        PingApp {
+            sink: OnceCell::new(),
+            verbose,
+            quiet: false,
+            destination,
+            local_node_id: OnceCell::new(),
+            local_eid: OnceCell::new(),
+            state: Arc::new(Mutex::new(PingState {
+                sent: 0,
+                received: 0,
+                min_rtt: None,
+                max_rtt: None,
+                sum_rtt: std::time::Duration::ZERO,
+                sum_rtt_squared_us: 0,
+                sent_times: HashMap::new(),
+                replied: HashSet::new(),
+                path_hops: HashMap::new(),
+                bundle_id_to_seqno: HashMap::new(),
+            })),
+            semaphore: Arc::new(tokio::sync::Semaphore::new(0)),
+            keystore: KeyStore::empty(),
+            policy,
+        }
+    }
+
+    #[test]
+    fn test_verify_policy_unsigned_behavior() -> anyhow::Result<()> {
+        let args = Args::try_parse_from(["dtnping", "dtn://node2/echo"])?;
+        assert_eq!(args.verify_policy, VerifyPolicy::Warn);
+
+        let source: Eid = "dtn://node2/echo".parse()?;
+        let dest: Eid = "dtn://node1/dtnping-1".parse()?;
+        let payload = encode_ping_payload(1, 0);
+        let (_, unsigned) = Builder::new(source.clone(), dest)
+            .with_payload(payload.into())
+            .with_lifetime(std::time::Duration::from_secs(60))
+            .build(CreationTimestamp::now())
+            .map_err(|e| anyhow::anyhow!("failed to build bundle: {e}"))?;
+
+        // Warn emits WARNING unconditionally even when verbose = false.
+        let mut buf = Vec::new();
+        let warn_app = make_ping_app(VerifyPolicy::Warn, false, source.clone());
+        assert_eq!(
+            warn_app.verify_incoming(&unsigned, &source, &mut buf),
+            dtnpm::CliVerifyOutcome::Accept {
+                signature_valid: false
+            }
+        );
+        assert_eq!(
+            String::from_utf8(buf)?,
+            format!("WARNING: Unsigned bundle received from {source}\n")
+        );
+
+        // Ignore stays silent.
+        let mut buf = Vec::new();
+        let ignore_app = make_ping_app(VerifyPolicy::Ignore, false, source.clone());
+        assert_eq!(
+            ignore_app.verify_incoming(&unsigned, &source, &mut buf),
+            dtnpm::CliVerifyOutcome::Accept {
+                signature_valid: false
+            }
+        );
+        assert!(buf.is_empty());
+
+        // Strict rejects unsigned replies.
+        let mut buf = Vec::new();
+        let strict_app = make_ping_app(VerifyPolicy::Strict, false, source.clone());
+        assert_eq!(
+            strict_app.verify_incoming(&unsigned, &source, &mut buf),
+            dtnpm::CliVerifyOutcome::Drop
+        );
+        assert!(String::from_utf8(buf)?.contains("WARNING: Unsigned bundle received from"));
+
+        Ok(())
     }
 }

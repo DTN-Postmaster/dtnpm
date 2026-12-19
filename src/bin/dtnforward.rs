@@ -1,7 +1,7 @@
 use anyhow::Context;
 use bytes::Bytes;
 use clap::Parser;
-use dtnpm_core::cli_security::{KeyStore, VerifyPolicy, VerifyResult, load_key, verify_bundle};
+use dtnpm_core::cli_security::{KeyStore, VerifyPolicy, load_key};
 use dtnpm_core::{NoopSenderCla, normalize_eid, resolve_grpc_port};
 use hardy_bpa::async_trait;
 use hardy_bpa::bpa::BpaRegistration;
@@ -150,6 +150,24 @@ struct ForwardService {
     raw: bool,
 }
 
+impl ForwardService {
+    fn verify_incoming(
+        &self,
+        data: &[u8],
+        source: &Eid,
+        err_out: &mut impl std::io::Write,
+    ) -> dtnpm::CliVerifyOutcome {
+        dtnpm::verify_cli_bundle_with_writer(
+            data,
+            source,
+            &self.keystore,
+            self.policy,
+            self.verbose,
+            err_out,
+        )
+    }
+}
+
 #[async_trait]
 impl BpaService for ForwardService {
     async fn on_register(&self, source: &Eid, sink: Box<dyn ServiceSink>) {
@@ -187,39 +205,10 @@ impl BpaService for ForwardService {
             );
         }
 
-        if self.policy != VerifyPolicy::Ignore {
-            let res = verify_bundle(&data, &self.keystore);
-            match res {
-                VerifyResult::Valid => {
-                    if self.verbose {
-                        eprintln!(
-                            "Signature verified successfully for inner bundle from {}",
-                            inner_source
-                        );
-                    }
-                }
-                VerifyResult::Invalid(reason) => {
-                    eprintln!(
-                        "WARNING: Signature verification failed for inner bundle from {}: {}",
-                        inner_source, reason
-                    );
-                    if self.policy == VerifyPolicy::Strict {
-                        eprintln!("Bundle dropped due to strict verification policy.");
-                        return Ok(());
-                    }
-                }
-                VerifyResult::Unsigned => {
-                    if self.policy == VerifyPolicy::Strict {
-                        eprintln!(
-                            "WARNING: Unsigned inner bundle received from {}. Dropped due to strict verification policy.",
-                            inner_source
-                        );
-                        return Ok(());
-                    } else if self.verbose {
-                        eprintln!("Received unsigned inner bundle from {}", inner_source);
-                    }
-                }
-            }
+        if self.verify_incoming(&data, &inner_source, &mut std::io::stderr())
+            == dtnpm::CliVerifyOutcome::Drop
+        {
+            return Ok(());
         }
 
         // Check nesting depth
@@ -517,5 +506,82 @@ mod tests {
         let rem = get_remaining_lifetime(&bundle).unwrap();
         assert!(rem.as_secs() <= 3600);
         assert!(rem.as_secs() >= 3590); // Allow slight execution latency
+    }
+
+    fn make_forward_service(
+        policy: VerifyPolicy,
+        verbose: bool,
+        target: Eid,
+        sender: Eid,
+    ) -> ForwardService {
+        ForwardService {
+            service_sink: OnceCell::new(),
+            sender_cla: Arc::new(NoopSenderCla::default()),
+            target_destination: target,
+            sender_eid: sender,
+            keystore: KeyStore::empty(),
+            policy,
+            verbose,
+            lifetime: None,
+            lifetime_default: 3600,
+            max_depth: 10,
+            outer_sign_key: None,
+            outer_sign_key_file: None,
+            outer_security_source: None,
+            raw: false,
+        }
+    }
+
+    #[test]
+    fn test_verify_policy_unsigned_behavior() -> anyhow::Result<()> {
+        let args = Args::try_parse_from(["dtnforward", "-t", "dtn://relay/bibe"])?;
+        assert_eq!(args.verify_policy, VerifyPolicy::Warn);
+
+        let source: Eid = "dtn://node1/sender".parse()?;
+        let dest: Eid = "dtn://node2/incoming".parse()?;
+        let target: Eid = "dtn://relay/bibe".parse()?;
+        let (_, unsigned) = Builder::new(source.clone(), dest.clone())
+            .with_payload(b"inner".to_vec().into())
+            .with_lifetime(Duration::from_secs(60))
+            .build(CreationTimestamp::now())
+            .map_err(|e| anyhow::anyhow!("failed to build bundle: {e}"))?;
+
+        // Warn emits WARNING unconditionally even when verbose = false.
+        let mut buf = Vec::new();
+        let warn_svc =
+            make_forward_service(VerifyPolicy::Warn, false, target.clone(), dest.clone());
+        assert_eq!(
+            warn_svc.verify_incoming(&unsigned, &source, &mut buf),
+            dtnpm::CliVerifyOutcome::Accept {
+                signature_valid: false
+            }
+        );
+        assert_eq!(
+            String::from_utf8(buf)?,
+            format!("WARNING: Unsigned bundle received from {source}\n")
+        );
+
+        // Ignore stays silent.
+        let mut buf = Vec::new();
+        let ignore_svc =
+            make_forward_service(VerifyPolicy::Ignore, false, target.clone(), dest.clone());
+        assert_eq!(
+            ignore_svc.verify_incoming(&unsigned, &source, &mut buf),
+            dtnpm::CliVerifyOutcome::Accept {
+                signature_valid: false
+            }
+        );
+        assert!(buf.is_empty());
+
+        // Strict rejects unsigned bundles.
+        let mut buf = Vec::new();
+        let strict_svc = make_forward_service(VerifyPolicy::Strict, false, target, dest);
+        assert_eq!(
+            strict_svc.verify_incoming(&unsigned, &source, &mut buf),
+            dtnpm::CliVerifyOutcome::Drop
+        );
+        assert!(String::from_utf8(buf)?.contains("WARNING: Unsigned bundle received from"));
+
+        Ok(())
     }
 }
