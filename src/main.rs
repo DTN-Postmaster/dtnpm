@@ -237,6 +237,15 @@ fn apply_remote_webui_auth_default(config: &mut HamConfig) {
 }
 
 #[cfg(feature = "web-core")]
+fn remote_webui_listen_addr(config: &HamConfig) -> std::net::SocketAddr {
+    config
+        .web
+        .as_ref()
+        .map(|w| w.address)
+        .unwrap_or_else(|| std::net::SocketAddr::from(([127, 0, 0, 1], 8088)))
+}
+
+#[cfg(feature = "web-core")]
 #[allow(clippy::vec_init_then_push)]
 async fn run_remote_webui(
     mut config: HamConfig,
@@ -256,11 +265,7 @@ async fn run_remote_webui(
 
     apply_remote_webui_auth_default(&mut config);
 
-    let listen_addr = config
-        .web
-        .as_ref()
-        .map(|w| w.address)
-        .unwrap_or_else(|| std::net::SocketAddr::from(([127, 0, 0, 1], 8080)));
+    let listen_addr = remote_webui_listen_addr(&config);
 
     let internal_storage = if config.storage.in_memory {
         InternalStorage::new_in_memory_with_quota(config.application.quota.max_storage)?
@@ -665,5 +670,24 @@ mod tests {
         let mut cfg_proxy = HamConfig::load(Some(&explicit_proxy_path)).unwrap();
         apply_remote_webui_auth_default(&mut cfg_proxy);
         assert_eq!(cfg_proxy.auth.mode, AuthMode::Proxy);
+    }
+
+    #[test]
+    fn test_remote_webui_listen_addr_defaults_to_8088() {
+        let mut cfg = HamConfig {
+            web: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            remote_webui_listen_addr(&cfg),
+            std::net::SocketAddr::from(([127, 0, 0, 1], 8088))
+        );
+
+        let custom: std::net::SocketAddr = "127.0.0.1:9090".parse().unwrap();
+        cfg.web = Some(dtnpm_core::config::WebConfig {
+            address: custom,
+            ..Default::default()
+        });
+        assert_eq!(remote_webui_listen_addr(&cfg), custom);
     }
 }

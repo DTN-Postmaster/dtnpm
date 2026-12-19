@@ -459,15 +459,16 @@ impl HamServer {
                     }
 
                     let runtime_handle: Arc<dyn dtnpm_core::cla_supervisor::ClaRuntimeHandle> =
-                        Arc::new(crate::cla_runtime::MercuryRuntimeHandle {
-                            cla: cla.clone(),
-                            cla_manager: cla_manager.clone(),
-                            cla_name: cla_config.name.clone(),
-                            default_peer: mercury_cfg.peers.first().map(|p| p.callsign.clone()),
-                            grace_period: mercury_cfg
+                        Arc::new(crate::cla_runtime::MercuryRuntimeHandle::new(
+                            cla.clone(),
+                            cla_manager.clone(),
+                            cla_config.name.clone(),
+                            mercury_cfg.peers.first().map(|p| p.callsign.clone()),
+                            mercury_cfg
                                 .grace_period
                                 .unwrap_or(std::time::Duration::from_secs(30)),
-                        });
+                            cla_config.enabled,
+                        ));
                     crate::cla_runtime::spawn_mercury_telemetry_bridge(
                         cla.clone(),
                         cla_manager.clone(),

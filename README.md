@@ -38,14 +38,14 @@ Modular assembly repository for **DTN Postmaster** (`dtnpm`), combining [`dtnpm-
 | `node-headless` | Headless RF/TCPCL router node with gRPC: `node`, `cla-ltp`, `cla-hqfbp`, `cla-mercury` |
 | `webui-remote` | Remote operator console over gRPC: `web-core`, `mod-chat`, `mod-files`, `mod-senml` |
 | `minimal` | Minimal station with BPA, CLI utilities, and Rego routing/WebUI: `node`, `cli`, `mod-rego-routing` |
-| `cli` *(default)* | Enables `dtnpm` CLI entrypoint and the 11 utility binaries |
+| `cli` *(default)* | Enables `dtnpm` CLI entrypoint and the 10 utility binaries |
 | `instrument` | Enables tracing spans (`tracing/attributes`, `hardy-bpa/instrument`) |
 
 ## Included Binaries (`cli` feature)
 
 - `dtnpm`: Main BPA daemon and interactive configuration wizard
-- `dtnbasket`, `dtnbasket-cli`: BPv7 Gemini/Web-over-DTN basket gateway and CLI
-- `dtnbib`: Bundle-in-Bundle Encapsulation (BIBE) forwarder
+- `dtnatlas`: `/atlas` neighbor, alias, and contact directory query CLI
+- `dtnbib`: Bundle-in-Bundle Encapsulation (BIBE) decapsulator
 - `dtnfiles`, `dtnforward`, `dtnping`, `dtnprint`, `dtnquery`, `dtnsend`, `dtntrigger`, `hdy-stats`
 
 ## Build, Test, and Profile Checks

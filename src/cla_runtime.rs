@@ -951,6 +951,12 @@ pub fn spawn_mercury_telemetry_bridge(
     });
 }
 
+#[cfg(feature = "cla-mercury")]
+struct MercuryCancelState {
+    activation_cancel: CancellationToken,
+    window_cancel: CancellationToken,
+}
+
 /// Runtime handle for `MercuryCla`.
 #[cfg(feature = "cla-mercury")]
 pub struct MercuryRuntimeHandle {
@@ -959,6 +965,85 @@ pub struct MercuryRuntimeHandle {
     pub cla_name: String,
     pub default_peer: Option<String>,
     pub grace_period: Duration,
+    cancel_state: std::sync::Mutex<MercuryCancelState>,
+}
+
+#[cfg(feature = "cla-mercury")]
+impl MercuryRuntimeHandle {
+    /// Creates a new runtime handle for [`dtnpm_cla_mercury_arq::MercuryCla`].
+    ///
+    /// When `initial_enabled` is `false`, the per-CLA activation cancellation token
+    /// starts cancelled until [`resume`](ClaRuntimeHandle::resume) /
+    /// [`enable`](ClaRuntimeHandle::enable) is called.
+    #[must_use]
+    pub fn new(
+        cla: Arc<dtnpm_cla_mercury_arq::MercuryCla>,
+        cla_manager: ClaManager,
+        cla_name: String,
+        default_peer: Option<String>,
+        grace_period: Duration,
+        initial_enabled: bool,
+    ) -> Self {
+        let activation_cancel = CancellationToken::new();
+        if !initial_enabled {
+            activation_cancel.cancel();
+        }
+        let window_cancel = activation_cancel.child_token();
+        Self {
+            cla,
+            cla_manager,
+            cla_name,
+            default_peer,
+            grace_period,
+            cancel_state: std::sync::Mutex::new(MercuryCancelState {
+                activation_cancel,
+                window_cancel,
+            }),
+        }
+    }
+
+    /// Returns a cancellation token cancelled whenever this CLA is paused, disabled,
+    /// or unregistered, mirroring [`ManagedTcpclv4Cla::activation_cancel_token`].
+    #[must_use]
+    pub fn activation_cancel_token(&self) -> CancellationToken {
+        self.cancel_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .activation_cancel
+            .clone()
+    }
+
+    /// Cancels any previously active manual window task for this CLA and returns a
+    /// fresh child token linked to the current `activation_cancel` generation.
+    fn next_window_cancel_token(&self) -> CancellationToken {
+        let mut guard = self.cancel_state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.window_cancel.cancel();
+        let next = guard.activation_cancel.child_token();
+        guard.window_cancel = next.clone();
+        next
+    }
+
+    /// Cancels any in-flight manual window attempt without disabling future windows.
+    fn cancel_active_window(&self) {
+        let mut guard = self.cancel_state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.window_cancel.cancel();
+        guard.window_cancel = guard.activation_cancel.child_token();
+    }
+
+    /// Cancels the per-CLA activation token (and all derived window child tokens).
+    fn cancel_activation(&self) {
+        let guard = self.cancel_state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.activation_cancel.cancel();
+    }
+
+    /// Resets the per-CLA activation token on `resume`/`enable` if it was cancelled.
+    fn reset_activation_cancel(&self) {
+        let mut guard = self.cancel_state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.activation_cancel.is_cancelled() {
+            guard.activation_cancel = CancellationToken::new();
+            guard.window_cancel = guard.activation_cancel.child_token();
+        }
+    }
 }
 
 #[cfg(feature = "cla-mercury")]
@@ -980,6 +1065,11 @@ impl ClaRuntimeHandle for MercuryRuntimeHandle {
                 "Target peer callsign is required to open a Mercury ARQ window".to_string()
             })?;
 
+        let cancel = self.next_window_cancel_token();
+        if cancel.is_cancelled() {
+            return Err("Mercury ARQ CLA is paused or disabled".to_string());
+        }
+
         let cla = self.cla.clone();
         let mgr = self.cla_manager.clone();
         let cla_name = self.cla_name.clone();
@@ -999,7 +1089,7 @@ impl ClaRuntimeHandle for MercuryRuntimeHandle {
                 &target,
                 duration,
                 "Mercury ARQ connect to",
-                None,
+                Some(&cancel),
                 || {
                     let cla = cla.clone();
                     let target = target.clone();
@@ -1018,7 +1108,9 @@ impl ClaRuntimeHandle for MercuryRuntimeHandle {
             };
 
             if connected {
-                if mgr.is_cla_or_peer_silenced(&cla_name, Some(&target)).await {
+                if cancel.is_cancelled()
+                    || mgr.is_cla_or_peer_silenced(&cla_name, Some(&target)).await
+                {
                     let _ = cla.disconnect().await;
                     return;
                 }
@@ -1045,8 +1137,13 @@ impl ClaRuntimeHandle for MercuryRuntimeHandle {
                 const DRAIN_QUIET_WINDOW: Duration = Duration::from_secs(15);
 
                 loop {
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                    if !cla.is_connected().await
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => break,
+                        _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                    }
+                    if cancel.is_cancelled()
+                        || !cla.is_connected().await
                         || mgr.is_cla_or_peer_silenced(&cla_name, Some(&target)).await
                     {
                         break;
@@ -1085,11 +1182,12 @@ impl ClaRuntimeHandle for MercuryRuntimeHandle {
                 if cla.is_connected().await {
                     let _ = cla.disconnect().await;
                 }
-                if !mgr.is_cla_or_peer_silenced(&cla_name, None).await {
+                if !cancel.is_cancelled() && !mgr.is_cla_or_peer_silenced(&cla_name, None).await {
                     mgr.set_cla_state(&cla_name, ClaOperationalState::IdleManual, None, None)
                         .await;
                 }
-            } else if !mgr.is_cla_or_peer_silenced(&cla_name, None).await {
+            } else if !cancel.is_cancelled() && !mgr.is_cla_or_peer_silenced(&cla_name, None).await
+            {
                 mgr.set_cla_state(&cla_name, ClaOperationalState::IdleManual, None, last_err)
                     .await;
             }
@@ -1098,15 +1196,29 @@ impl ClaRuntimeHandle for MercuryRuntimeHandle {
     }
 
     async fn abort(&self) -> Result<(), String> {
+        self.cancel_active_window();
         self.cla.abort().await.map_err(|e| e.to_string())
     }
 
     async fn pause(&self) -> Result<(), String> {
+        self.cancel_activation();
         self.cla.pause().await.map_err(|e| e.to_string())
     }
 
+    async fn disable(&self) -> Result<(), String> {
+        self.pause().await
+    }
+
     async fn resume(&self) -> Result<(), String> {
-        self.cla.resume().await.map_err(|e| e.to_string())
+        let res = self.cla.resume().await.map_err(|e| e.to_string());
+        if res.is_ok() {
+            self.reset_activation_cancel();
+        }
+        res
+    }
+
+    async fn enable(&self) -> Result<(), String> {
+        self.resume().await
     }
 
     async fn send_raw_command(&self, cmd: &str) -> Result<(), String> {
@@ -1134,6 +1246,7 @@ impl ClaRuntimeHandle for MercuryRuntimeHandle {
     }
 
     async fn shutdown_and_unregister(&self) {
+        self.cancel_activation();
         let endpoint: Arc<dyn dtnpm_core::coordinator::ContactExecutionEndpoint> = self.cla.clone();
         self.cla_manager
             .unregister_contact_endpoint(&endpoint)
@@ -2222,13 +2335,14 @@ impl ClaEngineFactory for HamClaEngineFactory {
                     coordinator_status = Some(coord.status_receiver());
                     pending_coordinators.push(coord);
                 }
-                let handle: Arc<dyn ClaRuntimeHandle> = Arc::new(MercuryRuntimeHandle {
-                    cla: cla.clone(),
-                    cla_manager: self.cla_manager.clone(),
-                    cla_name: cfg.name.clone(),
-                    default_peer: mercury_cfg.peers.first().map(|p| p.callsign.clone()),
-                    grace_period: mercury_cfg.grace_period.unwrap_or(Duration::from_secs(30)),
-                });
+                let handle: Arc<dyn ClaRuntimeHandle> = Arc::new(MercuryRuntimeHandle::new(
+                    cla.clone(),
+                    self.cla_manager.clone(),
+                    cfg.name.clone(),
+                    mercury_cfg.peers.first().map(|p| p.callsign.clone()),
+                    mercury_cfg.grace_period.unwrap_or(Duration::from_secs(30)),
+                    cfg.enabled,
+                ));
                 spawn_mercury_telemetry_bridge(
                     cla.clone(),
                     self.cla_manager.clone(),
@@ -2478,10 +2592,11 @@ impl ClaEngineFactory for HamClaEngineFactory {
     }
 }
 
-#[cfg(all(test, feature = "cla-hqfbp"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[cfg(feature = "cla-hqfbp")]
     #[test]
     fn test_build_hqfbp_targets_schedule_modes_and_cron_validation() {
         let mut cfg = dtnpm_cla_hqfbp_kiss::Config::default();
@@ -2557,5 +2672,194 @@ mod tests {
                 end: Some(_)
             }
         ));
+    }
+
+    #[cfg(feature = "cla-mercury")]
+    struct NoopTestSink;
+
+    #[cfg(feature = "cla-mercury")]
+    #[async_trait]
+    impl Sink for NoopTestSink {
+        async fn unregister(&self) {}
+
+        async fn dispatch(
+            &self,
+            _peer_node: Option<&NodeId>,
+            _peer_addr: Option<&ClaAddress>,
+            _stream: &mut dyn Receiver<Segment>,
+        ) -> ClaResult<Acceptance> {
+            Ok(Acceptance::Accepted)
+        }
+
+        async fn add_peer(&self, _cla_addr: ClaAddress, _node_ids: &[NodeId]) -> ClaResult<bool> {
+            Ok(true)
+        }
+
+        async fn remove_peer(&self, _cla_addr: &ClaAddress) -> ClaResult<bool> {
+            Ok(true)
+        }
+
+        async fn transfer_outcome(
+            &self,
+            _bundle_id: &Id,
+            _outcome: TransferOutcome,
+        ) -> ClaResult<()> {
+            Ok(())
+        }
+    }
+
+    #[cfg(feature = "cla-mercury")]
+    #[tokio::test]
+    async fn test_mercury_open_window_retry_aborts_immediately_on_abort_pause_disable() {
+        // Grab two unused localhost ephemeral ports so the Mercury driver fails fast offline
+        // and `retry_until_deadline` enters its >= 1.5s exponential backoff sleep.
+        let ctl_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let control_addr = ctl_listener.local_addr().unwrap();
+        let data_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let data_addr = data_listener.local_addr().unwrap();
+        drop(ctl_listener);
+        drop(data_listener);
+
+        let cla_name = "mercury-cancel-test";
+        let cla_cfg = ClaConfig {
+            name: cla_name.to_string(),
+            enabled: true,
+            aliases: vec![],
+            advertise: true,
+            schedule: None,
+            max_retries: None,
+            modem_process: None,
+            cat_control: None,
+            policy: None,
+            cla_type: ClaType::MercuryArq(dtnpm_core::config::cla::MercuryArqHamConfig {
+                my_callsign: Some("STATA".to_string()),
+                control_addr,
+                data_addr,
+                bandwidth: 2300,
+                connect_timeout: Some(Duration::from_secs(2)),
+                grace_period: Some(Duration::from_secs(5)),
+                idle_timeout: None,
+                monitor_beacons: false,
+                peers: vec![],
+            }),
+        };
+
+        let cla_manager = ClaManager::new();
+        cla_manager
+            .register_managed_cla(ManagedClaEntry::from_config(cla_cfg))
+            .await;
+        let mut console_rx = cla_manager.subscribe_console(cla_name).await.unwrap();
+
+        let mercury_cla = Arc::new(dtnpm_cla_mercury_arq::MercuryCla::new(
+            dtnpm_cla_mercury_arq::Config {
+                my_callsign: "STATA".to_string(),
+                control_addr,
+                data_addr,
+                connect_timeout: Some(Duration::from_secs(2)),
+                monitor_beacons: false,
+                ..Default::default()
+            },
+        ));
+        let local_node: NodeId = "dtn://stata/".parse().unwrap();
+        mercury_cla
+            .on_register(Box::new(NoopTestSink), &[local_node], None)
+            .await;
+
+        let handle = MercuryRuntimeHandle::new(
+            mercury_cla.clone(),
+            cla_manager.clone(),
+            cla_name.to_string(),
+            Some("STATB".to_string()),
+            Duration::from_secs(5),
+            true,
+        );
+
+        async fn wait_first_failure_and_sleep(
+            rx: &mut tokio::sync::broadcast::Receiver<dtnpm_core::cla_supervisor::ClaConsoleEntry>,
+        ) {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                assert!(
+                    !remaining.is_zero(),
+                    "timed out waiting for first Mercury retry failure log"
+                );
+                let entry = tokio::time::timeout(remaining, rx.recv())
+                    .await
+                    .expect("console recv timed out")
+                    .expect("console channel closed");
+                if entry.line.contains("Mercury ARQ connect to STATB failed") {
+                    break;
+                }
+            }
+            // Let retry_until_deadline advance into its >= 1.5s backoff sleep.
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        async fn wait_task_exit(cla: &Arc<dtnpm_cla_mercury_arq::MercuryCla>, baseline: usize) {
+            let start = tokio::time::Instant::now();
+            while Arc::strong_count(cla) > baseline {
+                assert!(
+                    start.elapsed() < Duration::from_millis(500),
+                    "sleeping Mercury open_window retry did not abort immediately (elapsed={:?})",
+                    start.elapsed()
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+
+        let baseline = Arc::strong_count(&mercury_cla);
+
+        // 1. abort() cancels the sleeping retry immediately without disabling future windows.
+        handle
+            .open_window(Some("STATB".to_string()), Duration::from_secs(30), false)
+            .await
+            .unwrap();
+        wait_first_failure_and_sleep(&mut console_rx).await;
+        assert!(Arc::strong_count(&mercury_cla) > baseline);
+        handle.abort().await.unwrap();
+        wait_task_exit(&mercury_cla, baseline).await;
+
+        // 2. pause() cancels the sleeping retry immediately and blocks subsequent open_window until resume().
+        handle
+            .open_window(Some("STATB".to_string()), Duration::from_secs(30), false)
+            .await
+            .unwrap();
+        wait_first_failure_and_sleep(&mut console_rx).await;
+        assert!(Arc::strong_count(&mercury_cla) > baseline);
+        handle.pause().await.unwrap();
+        wait_task_exit(&mercury_cla, baseline).await;
+        assert!(handle.activation_cancel_token().is_cancelled());
+        assert!(
+            handle
+                .open_window(Some("STATB".to_string()), Duration::from_secs(30), false)
+                .await
+                .is_err()
+        );
+
+        // 3. resume() resets the activation token; disable() cancels the next sleeping retry immediately.
+        handle.resume().await.unwrap();
+        assert!(!handle.activation_cancel_token().is_cancelled());
+        handle
+            .open_window(Some("STATB".to_string()), Duration::from_secs(30), false)
+            .await
+            .unwrap();
+        wait_first_failure_and_sleep(&mut console_rx).await;
+        assert!(Arc::strong_count(&mercury_cla) > baseline);
+        handle.disable().await.unwrap();
+        wait_task_exit(&mercury_cla, baseline).await;
+        assert!(handle.activation_cancel_token().is_cancelled());
+        assert!(
+            handle
+                .open_window(Some("STATB".to_string()), Duration::from_secs(30), false)
+                .await
+                .is_err()
+        );
+
+        // 4. enable() restores the activation token cleanly.
+        handle.enable().await.unwrap();
+        assert!(!handle.activation_cancel_token().is_cancelled());
+
+        handle.shutdown_and_unregister().await;
     }
 }

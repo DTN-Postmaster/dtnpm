@@ -4,8 +4,8 @@
 
 | Version | Supported | Notes |
 | --- | --- | --- |
-| `0.2.x` (`main`) | Yes | Active security updates & Cyber Resilience Act (CRA) alignment |
-| `< 0.2.0` | No | Pre-split development snapshots |
+| `0.3.x` (`main`, `0.3.0-rc.3`) | Yes | Active security updates & Cyber Resilience Act (CRA) alignment |
+| `< 0.3.0` | No | Pre-0.3 development snapshots |
 
 ## Reporting a Vulnerability
 
@@ -20,7 +20,7 @@ Please report security vulnerabilities responsibly rather than opening public Gi
 - **gRPC Authentication & Registration Gate (`DTNPM-01`)**: Internal ephemeral loopback gRPC sockets are guarded by `GrpcRegistrationGate` / `GuardedBpaRegistration` so unprivileged local processes cannot bypass `GrpcSecurityGateway`. Direct unauthenticated gRPC is only exposed if `[grpc.auth] enabled = false` is explicitly configured without a security gateway.
 - **Credentials & Config Files (`XC-05`, `CRA-01`)**:
   - `dtnpm user add` and `dtnpm user passwd` support `--password-stdin` (and warn when deprecated `--password` is passed on CLI).
-  - All gRPC client CLIs (`dtnpm`, `dtnbib`, `dtnfiles`, `dtnforward`, `dtnping`, `dtnprint`, `dtnsend`, `dtntrigger`, `hdy-stats`) support `--token-file` (`0600`) in addition to `DTN_HDY_TOKEN` / UDS `--socket`.
+  - All gRPC client CLIs (`dtnpm`, `dtnatlas`, `dtnbib`, `dtnfiles`, `dtnforward`, `dtnping`, `dtnprint`, `dtnsend`, `dtntrigger`, `hdy-stats`) support `--token-file` (`0600`) in addition to `DTN_HDY_TOKEN` / UDS `--socket`.
   - Wizard-generated configuration files are saved with `0600` POSIX permissions.
   - Provided `systemd` units run under dedicated unprivileged user/group `dtnpm` with `ProtectSystem=strict`, `ProtectHome=true`, and `NoNewPrivileges=true`.
 - **Utility Hardening (`DTNPM-02`, `CLI-01`)**:
@@ -31,4 +31,4 @@ Please report security vulnerabilities responsibly rather than opening public Gi
 
 ## Coordinated Vulnerability Disclosure & VEX
 
-CycloneDX SBOMs (`sbom.json`) are generated on every CI run. Advisory ignores and VEX justifications are tracked in `.cargo/audit.toml` (currently `ignore = []`, with zero active vulnerability ignores after `RUSTSEC-2026-0459` was resolved by upgrading `rusqlite`) and `deny.toml` (currently ignoring only unmaintained transitive-crate notices `RUSTSEC-2026-0543` (`chrono`) and `RUSTSEC-2026-0555` (`chrono-tz`) pulled via `regorus` / `dtnpm-core` pending upstream upgrades).
+CycloneDX SBOMs (`sbom.cdx.json`) are generated on every CI/release run. Advisory ignores and VEX justifications are tracked in `.cargo/audit.toml` (currently `ignore = []`, with zero active vulnerability ignores after `RUSTSEC-2026-0459` was resolved by upgrading `rusqlite`) and `deny.toml` (currently ignoring only unmaintained transitive-crate notices `RUSTSEC-2026-0543` (`chrono`) and `RUSTSEC-2026-0555` (`chrono-tz`) pulled via `regorus` / `dtnpm-core` pending upstream upgrades).

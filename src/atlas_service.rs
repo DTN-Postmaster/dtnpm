@@ -37,6 +37,33 @@ struct RateLimiterState {
     global_recent: VecDeque<Instant>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AtlasVerifyDecision {
+    Accept,
+    AcceptWarn,
+    DropInvalid,
+    DropStrict,
+}
+
+fn evaluate_atlas_verify_policy(
+    policy: VerifyPolicy,
+    auth_status: AuthStatus,
+) -> AtlasVerifyDecision {
+    if policy == VerifyPolicy::Ignore {
+        return AtlasVerifyDecision::Accept;
+    }
+    if auth_status == AuthStatus::Invalid {
+        return AtlasVerifyDecision::DropInvalid;
+    }
+    if policy == VerifyPolicy::Strict && auth_status != AuthStatus::Valid {
+        return AtlasVerifyDecision::DropStrict;
+    }
+    if policy == VerifyPolicy::Warn && auth_status != AuthStatus::Valid {
+        return AtlasVerifyDecision::AcceptWarn;
+    }
+    AtlasVerifyDecision::Accept
+}
+
 fn extract_node_eid_key(eid: &Eid) -> String {
     match eid {
         Eid::Dtn { node_name, .. } => {
@@ -165,23 +192,31 @@ impl Service for DtnpmAtlasService {
             return Ok(());
         };
 
-        let auth_status = verify_parsed_bundle(&parsed, &self.keystore);
-        if auth_status == AuthStatus::Invalid {
-            warn!("DtnpmAtlasService: dropping bundle with invalid BPSec signature");
-            return Ok(());
-        }
-        if self.keystore.get_policy() == VerifyPolicy::Strict && auth_status != AuthStatus::Valid {
-            warn!(
-                auth_status = ?auth_status,
-                "DtnpmAtlasService: dropping bundle due to strict BPSec policy without valid signature"
-            );
-            return Ok(());
-        }
-        if auth_status != AuthStatus::Valid {
-            warn!(
-                auth_status = ?auth_status,
-                "DtnpmAtlasService: accepting unverified request under non-strict VerifyPolicy"
-            );
+        let policy = self.keystore.get_policy();
+        let auth_status = if policy == VerifyPolicy::Ignore {
+            AuthStatus::Unsigned
+        } else {
+            verify_parsed_bundle(&parsed, &self.keystore)
+        };
+        match evaluate_atlas_verify_policy(policy, auth_status) {
+            AtlasVerifyDecision::Accept => {}
+            AtlasVerifyDecision::AcceptWarn => {
+                warn!(
+                    auth_status = ?auth_status,
+                    "DtnpmAtlasService: accepting unverified request under VerifyPolicy::Warn"
+                );
+            }
+            AtlasVerifyDecision::DropInvalid => {
+                warn!("DtnpmAtlasService: dropping bundle with invalid BPSec signature");
+                return Ok(());
+            }
+            AtlasVerifyDecision::DropStrict => {
+                warn!(
+                    auth_status = ?auth_status,
+                    "DtnpmAtlasService: dropping bundle due to strict BPSec policy without valid signature"
+                );
+                return Ok(());
+            }
         }
 
         let bundle = &parsed.bundle;
@@ -333,5 +368,57 @@ mod tests {
             );
         }
         assert!(!svc.check_and_record_rate_limit("dtn://node-overflow/"));
+    }
+
+    #[test]
+    fn test_evaluate_atlas_verify_policy_modes() {
+        // Ignore: silent accept regardless of auth_status (never logs a warning).
+        for status in [
+            AuthStatus::Valid,
+            AuthStatus::Unsigned,
+            AuthStatus::MissingKey,
+            AuthStatus::Invalid,
+        ] {
+            assert_eq!(
+                evaluate_atlas_verify_policy(VerifyPolicy::Ignore, status),
+                AtlasVerifyDecision::Accept
+            );
+        }
+
+        // Warn: accepts Valid silently, warns on Unsigned/MissingKey, drops Invalid fail-closed.
+        assert_eq!(
+            evaluate_atlas_verify_policy(VerifyPolicy::Warn, AuthStatus::Valid),
+            AtlasVerifyDecision::Accept
+        );
+        assert_eq!(
+            evaluate_atlas_verify_policy(VerifyPolicy::Warn, AuthStatus::Unsigned),
+            AtlasVerifyDecision::AcceptWarn
+        );
+        assert_eq!(
+            evaluate_atlas_verify_policy(VerifyPolicy::Warn, AuthStatus::MissingKey),
+            AtlasVerifyDecision::AcceptWarn
+        );
+        assert_eq!(
+            evaluate_atlas_verify_policy(VerifyPolicy::Warn, AuthStatus::Invalid),
+            AtlasVerifyDecision::DropInvalid
+        );
+
+        // Strict: fail-closed Valid-only.
+        assert_eq!(
+            evaluate_atlas_verify_policy(VerifyPolicy::Strict, AuthStatus::Valid),
+            AtlasVerifyDecision::Accept
+        );
+        assert_eq!(
+            evaluate_atlas_verify_policy(VerifyPolicy::Strict, AuthStatus::Unsigned),
+            AtlasVerifyDecision::DropStrict
+        );
+        assert_eq!(
+            evaluate_atlas_verify_policy(VerifyPolicy::Strict, AuthStatus::MissingKey),
+            AtlasVerifyDecision::DropStrict
+        );
+        assert_eq!(
+            evaluate_atlas_verify_policy(VerifyPolicy::Strict, AuthStatus::Invalid),
+            AtlasVerifyDecision::DropInvalid
+        );
     }
 }
