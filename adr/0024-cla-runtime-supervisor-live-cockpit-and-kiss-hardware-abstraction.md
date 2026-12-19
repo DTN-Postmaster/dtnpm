@@ -1,7 +1,14 @@
 # ADR 24: CLA Runtime Supervisor, Live Operation Cockpit, and Generic KISS Hardware Abstraction
 
 ## Status
-Accepted
+Accepted (Amended by [ADR 26](0026-cla-lifecycle-invariants-and-lossless-config-persistence.md))
+
+> [!IMPORTANT]
+> **Amended by [ADR 26](0026-cla-lifecycle-invariants-and-lossless-config-persistence.md)**:
+> - Failed transport/modem and peer dials (including manual `open-window`) must use exponential backoff with jitter (reset on connect and on pause/disable, optional `max_retries`, hard stop on window expiry).
+> - `DISABLED` is persisted **persist-first** (preserving per-peer `enabled` flags when disabling a CLA), whereas `PAUSED_BY_USER` is strictly runtime-only; both immediately abort active TX/sessions and reject inbound connections.
+> - All TOML config mutations must use `toml_edit` (preserving comments/formatting; `.yaml` hot-writes are legacy best-effort with a `warn!`).
+> - CLA abort/pause/disable cascades to all peers (`Resume CLA` resumes all enabled peers); runtime structures are pre-instantiated dormant at boot and reused in-place (never reinstantiated); scheduled/one-shot CLAs stay dormant at boot unless catching up mid-window.
 
 ## Context
 Amateur radio DTN nodes (`dtnpm`) simultaneously manage heterogeneous Convergence Layer Adapters (`tcpclv4`, `mercury-arq`, `ltp`, `hqfbp`, `file-cla`, and custom plugins). Previously, `dtnpm-web-core` only exposed read-only CLA cards and a basic peer connect button, lacking:
@@ -29,4 +36,4 @@ Amateur radio DTN nodes (`dtnpm`) simultaneously manage heterogeneous Convergenc
 
 ## Consequences
 - Operators gain full real-time RF observability and emergency abort controls from desktop and mobile browsers without SSH access.
-- Atomic `.tmp` (`0600`) + `rename` persistence keeps `config.yaml`/`config.toml` synchronized with hot WebUI changes.
+- Atomic `.tmp` (`0600`) + `rename` persistence keeps `config.yaml`/`config.toml` synchronized with hot WebUI changes. *(Amended by [ADR 26](0026-cla-lifecycle-invariants-and-lossless-config-persistence.md): `config.toml` is canonical and patched in-place via `toml_edit` to preserve comments/formatting; `.yaml` hot-writes are legacy best-effort with a `warn!`.)*

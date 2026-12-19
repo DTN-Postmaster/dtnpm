@@ -1,7 +1,13 @@
 # ADR 8: Mercury Connected CLA and Shared Contact Coordinator
 
 ## Status
-Accepted
+Accepted (Amended by [ADR 26](0026-cla-lifecycle-invariants-and-lossless-config-persistence.md))
+
+> [!IMPORTANT]
+> **Amended by [ADR 26](0026-cla-lifecycle-invariants-and-lossless-config-persistence.md)**:
+> - `ContactCoordinator` in schedule or one-shot mode must remain dormant at daemon startup (no dials, no modem subprocess) unless catching up mid-window.
+> - Failed modem/peer connections must use exponential backoff with jitter (reset on connect and on pause/disable, optional `max_retries`, hard stop on window expiry).
+> - CLA abort/pause/disable cascades immediately to all peers with immediate TX abort and inbound rejection, reusing runtime structures in-place.
 
 ## Context
 Deploying DTN BPv7 in amateur radio (HAM) environments requires leveraging real-time modems (such as Mercury TNC) over HF/VHF channels. Mercury offers both broadcast modes (using KISS over TCP) and reliable connected ARQ modes (over dedicated TCP control and data ports, typically 8300 and 8301).

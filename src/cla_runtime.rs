@@ -6,9 +6,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
+use dtnpm_core::backoff::{BackoffConfig, ExponentialBackoff};
 use dtnpm_core::cat_rigctld::{CatTelemetrySnapshot, RigctldClient};
 use dtnpm_core::cla_manager::{ClaManager, ManagedClaEntry};
-use dtnpm_core::cla_observer::{ObservedCla, PeerObserver};
+use dtnpm_core::cla_observer::{ClaLifecycleGate, ObservedCla, PeerObserver};
 use dtnpm_core::cla_supervisor::{
     ClaBuiltRuntime, ClaEngineFactory, ClaOperationalState, ClaRuntimeHandle, ConfigTrustSource,
     InFlightTransferDto, ModemProcessSupervisor, TncTelemetryDto, now_epoch_ms,
@@ -36,6 +37,16 @@ pub struct AuxProcessEndpointWrapper {
 #[async_trait]
 impl dtnpm_core::coordinator::ContactExecutionEndpoint for AuxProcessEndpointWrapper {
     async fn start_contact(&self, callsign: &str, node_id: Option<&NodeId>) -> Result<(), String> {
+        if self
+            .cla_manager
+            .is_cla_or_peer_silenced(&self.cla_name, Some(callsign))
+            .await
+        {
+            return Err(format!(
+                "Peer '{callsign}' on CLA '{}' is disabled or paused",
+                self.cla_name
+            ));
+        }
         self.cla_manager
             .ensure_aux_processes_running(&self.cla_name)
             .await;
@@ -51,6 +62,60 @@ impl dtnpm_core::coordinator::ContactExecutionEndpoint for AuxProcessEndpointWra
     }
 }
 
+enum RetryOutcome<T> {
+    Done(T),
+    Silenced,
+    TimedOut(Option<String>),
+}
+
+async fn retry_until_deadline<T, F, Fut>(
+    mgr: &ClaManager,
+    cla_name: &str,
+    peer_id: &str,
+    duration: Duration,
+    failure_prefix: &str,
+    mut op: F,
+) -> RetryOutcome<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, String>>,
+{
+    let deadline = tokio::time::Instant::now() + duration;
+    let mut backoff = ExponentialBackoff::new(BackoffConfig::default());
+    let mut last_err = None;
+
+    while tokio::time::Instant::now() < deadline {
+        if mgr.is_cla_or_peer_silenced(cla_name, Some(peer_id)).await {
+            backoff.reset();
+            return RetryOutcome::Silenced;
+        }
+        match op().await {
+            Ok(val) => {
+                backoff.reset();
+                return RetryOutcome::Done(val);
+            }
+            Err(msg) => {
+                mgr.push_console(
+                    cla_name,
+                    "TNC",
+                    format!("{failure_prefix} {peer_id} failed: {msg}"),
+                )
+                .await;
+                last_err = Some(msg);
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let Some(delay) = backoff.next_delay() else {
+                    break;
+                };
+                tokio::time::sleep(delay.min(remaining)).await;
+            }
+        }
+    }
+    RetryOutcome::TimedOut(last_err)
+}
+
 /// Runtime handle for `Tcpclv4`.
 pub struct TcpclRuntimeHandle {
     pub cla: Arc<hardy_tcpclv4::Tcpclv4>,
@@ -59,12 +124,66 @@ pub struct TcpclRuntimeHandle {
     pub default_peers: Vec<std::net::SocketAddr>,
 }
 
+impl TcpclRuntimeHandle {
+    fn spawn_continuous_dials(&self, max_retries: Option<u32>) {
+        for &addr in &self.default_peers {
+            let cla = self.cla.clone();
+            let mgr = self.cla_manager.clone();
+            let cla_name = self.cla_name.clone();
+            tokio::spawn(async move {
+                let mut backoff = ExponentialBackoff::new(BackoffConfig::with_bounds(
+                    Duration::from_secs(2),
+                    Duration::from_secs(60),
+                    max_retries,
+                ));
+                loop {
+                    if mgr
+                        .is_cla_or_peer_silenced(&cla_name, Some(&addr.to_string()))
+                        .await
+                    {
+                        backoff.reset();
+                        break;
+                    }
+                    match mgr.connect_tcp_peer(&cla, addr).await {
+                        Ok(true) => {
+                            backoff.reset();
+                            mgr.push_console(
+                                &cla_name,
+                                "TNC",
+                                format!("TCPCLv4 connected to {addr}"),
+                            )
+                            .await;
+                            break;
+                        }
+                        Ok(false) => {
+                            backoff.reset();
+                            break;
+                        }
+                        Err(e) => {
+                            mgr.push_console(
+                                &cla_name,
+                                "TNC",
+                                format!("TCPCLv4 connect to {addr} failed: {e}"),
+                            )
+                            .await;
+                            let Some(delay) = backoff.next_delay() else {
+                                break;
+                            };
+                            tokio::time::sleep(delay).await;
+                        }
+                    }
+                }
+            });
+        }
+    }
+}
+
 #[async_trait]
 impl ClaRuntimeHandle for TcpclRuntimeHandle {
     async fn open_window(
         &self,
         peer: Option<String>,
-        _duration: Duration,
+        duration: Duration,
         _until_drained: bool,
     ) -> Result<(), String> {
         let targets: Vec<std::net::SocketAddr> = match peer.as_deref().map(str::trim) {
@@ -77,38 +196,77 @@ impl ClaRuntimeHandle for TcpclRuntimeHandle {
         if targets.is_empty() {
             return Err("No TCPCLv4 peer address specified or configured".to_string());
         }
+        let window_dur = if duration.is_zero() {
+            Duration::from_secs(60)
+        } else {
+            duration
+        };
         for addr in targets {
             let cla = self.cla.clone();
             let mgr = self.cla_manager.clone();
             let cla_name = self.cla_name.clone();
             tokio::spawn(async move {
-                match mgr.connect_tcp_peer(&cla, addr).await {
-                    Ok(true) => {
-                        mgr.push_console(&cla_name, "TNC", format!("TCPCLv4 connected to {addr}"))
-                            .await;
-                    }
-                    Ok(false) => {
-                        mgr.push_console(
-                            &cla_name,
-                            "TNC",
-                            format!(
-                                "TCPCLv4 session to {addr} already active; skipping duplicate dial"
-                            ),
-                        )
-                        .await;
-                    }
-                    Err(e) => {
-                        mgr.push_console(
-                            &cla_name,
-                            "TNC",
-                            format!("TCPCLv4 connect to {addr} failed: {e}"),
-                        )
-                        .await;
-                    }
+                let peer_str = addr.to_string();
+                if let RetryOutcome::Done(connected) = retry_until_deadline(
+                    &mgr,
+                    &cla_name,
+                    &peer_str,
+                    window_dur,
+                    "TCPCLv4 connect to",
+                    || {
+                        let mgr = mgr.clone();
+                        let cla = cla.clone();
+                        async move {
+                            mgr.connect_tcp_peer(&cla, addr)
+                                .await
+                                .map_err(|e| e.to_string())
+                        }
+                    },
+                )
+                .await
+                {
+                    let msg = if connected {
+                        format!("TCPCLv4 connected to {addr}")
+                    } else {
+                        format!("TCPCLv4 session to {addr} already active; skipping duplicate dial")
+                    };
+                    mgr.push_console(&cla_name, "TNC", msg).await;
                 }
             });
         }
         Ok(())
+    }
+
+    async fn pause(&self) -> Result<(), String> {
+        self.cla_manager
+            .push_console(
+                &self.cla_name,
+                "TNC",
+                "TCPCLv4 paused; peers silenced".to_string(),
+            )
+            .await;
+        Ok(())
+    }
+
+    async fn disable(&self) -> Result<(), String> {
+        self.pause().await
+    }
+
+    async fn resume(&self) -> Result<(), String> {
+        if let Some(cfg) = self.cla_manager.get_cla_config(&self.cla_name).await
+            && !cfg.is_scheduled_or_oneshot()
+            && !self
+                .cla_manager
+                .is_cla_or_peer_silenced(&self.cla_name, None)
+                .await
+        {
+            self.spawn_continuous_dials(cfg.max_retries);
+        }
+        Ok(())
+    }
+
+    async fn enable(&self) -> Result<(), String> {
+        self.resume().await
     }
 
     async fn snapshot_tnc(&self) -> TncTelemetryDto {
@@ -263,88 +421,104 @@ impl ClaRuntimeHandle for MercuryRuntimeHandle {
         .await;
 
         tokio::spawn(async move {
-            match cla.connect_peer(&target, None).await {
-                Ok(()) => {
-                    mgr.set_cla_state(
-                        &cla_name,
-                        ClaOperationalState::Connected,
-                        Some(target.clone()),
-                        None,
-                    )
-                    .await;
-                    mgr.push_console(
-                        &cla_name,
-                        "TNC",
-                        format!("Mercury ARQ connected to {target}"),
-                    )
-                    .await;
+            let (connected, last_err) = match retry_until_deadline(
+                &mgr,
+                &cla_name,
+                &target,
+                duration,
+                "Mercury ARQ connect to",
+                || {
+                    let cla = cla.clone();
+                    let target = target.clone();
+                    async move {
+                        cla.connect_peer(&target, None)
+                            .await
+                            .map_err(|e| e.to_string())
+                    }
+                },
+            )
+            .await
+            {
+                RetryOutcome::Done(()) => (true, None),
+                RetryOutcome::Silenced => return,
+                RetryOutcome::TimedOut(err) => (false, err),
+            };
 
-                    let started_at = tokio::time::Instant::now();
-                    let mut last_activity_at = started_at;
-                    let init_snap = cla.telemetry_snapshot().await;
-                    let mut prev_tx = init_snap.tx_frames;
-                    let mut prev_rx = init_snap.rx_frames;
-                    let mut prev_acks = init_snap.cscl_acks_rx;
-                    const DRAIN_QUIET_WINDOW: Duration = Duration::from_secs(15);
+            if connected {
+                if mgr.is_cla_or_peer_silenced(&cla_name, Some(&target)).await {
+                    let _ = cla.disconnect().await;
+                    return;
+                }
+                mgr.set_cla_state(
+                    &cla_name,
+                    ClaOperationalState::Connected,
+                    Some(target.clone()),
+                    None,
+                )
+                .await;
+                mgr.push_console(
+                    &cla_name,
+                    "TNC",
+                    format!("Mercury ARQ connected to {target}"),
+                )
+                .await;
 
-                    loop {
-                        tokio::time::sleep(Duration::from_secs(1)).await;
-                        if !cla.is_connected().await {
-                            break;
-                        }
-                        let now = tokio::time::Instant::now();
-                        let snap = cla.telemetry_snapshot().await;
-                        let busy = snap.has_pending_transfers
-                            || snap.ptt_tx
-                            || snap.buffer_bytes.unwrap_or(0) > 0;
-                        if busy
-                            || snap.tx_frames != prev_tx
-                            || snap.rx_frames != prev_rx
-                            || snap.cscl_acks_rx != prev_acks
-                        {
-                            prev_tx = snap.tx_frames;
-                            prev_rx = snap.rx_frames;
-                            prev_acks = snap.cscl_acks_rx;
-                            last_activity_at = now;
-                        }
+                let started_at = tokio::time::Instant::now();
+                let mut last_activity_at = started_at;
+                let init_snap = cla.telemetry_snapshot().await;
+                let mut prev_tx = init_snap.tx_frames;
+                let mut prev_rx = init_snap.rx_frames;
+                let mut prev_acks = init_snap.cscl_acks_rx;
+                const DRAIN_QUIET_WINDOW: Duration = Duration::from_secs(15);
 
-                        if until_drained {
-                            if started_at.elapsed() >= duration
-                                || (started_at.elapsed() >= DRAIN_QUIET_WINDOW
-                                    && !busy
-                                    && last_activity_at.elapsed() >= DRAIN_QUIET_WINDOW)
-                            {
-                                break;
-                            }
-                        } else if started_at.elapsed() >= duration
-                            && (!busy || started_at.elapsed() >= duration + grace_period)
-                        {
-                            break;
-                        }
+                loop {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    if !cla.is_connected().await
+                        || mgr.is_cla_or_peer_silenced(&cla_name, Some(&target)).await
+                    {
+                        break;
+                    }
+                    let now = tokio::time::Instant::now();
+                    let snap = cla.telemetry_snapshot().await;
+                    let busy = snap.has_pending_transfers
+                        || snap.ptt_tx
+                        || snap.buffer_bytes.unwrap_or(0) > 0;
+                    if busy
+                        || snap.tx_frames != prev_tx
+                        || snap.rx_frames != prev_rx
+                        || snap.cscl_acks_rx != prev_acks
+                    {
+                        prev_tx = snap.tx_frames;
+                        prev_rx = snap.rx_frames;
+                        prev_acks = snap.cscl_acks_rx;
+                        last_activity_at = now;
                     }
 
-                    if cla.is_connected().await {
-                        let _ = cla.disconnect().await;
+                    if until_drained {
+                        if started_at.elapsed() >= duration
+                            || (started_at.elapsed() >= DRAIN_QUIET_WINDOW
+                                && !busy
+                                && last_activity_at.elapsed() >= DRAIN_QUIET_WINDOW)
+                        {
+                            break;
+                        }
+                    } else if started_at.elapsed() >= duration
+                        && (!busy || started_at.elapsed() >= duration + grace_period)
+                    {
+                        break;
                     }
+                }
+
+                if cla.is_connected().await {
+                    let _ = cla.disconnect().await;
+                }
+                if !mgr.is_cla_or_peer_silenced(&cla_name, None).await {
                     mgr.set_cla_state(&cla_name, ClaOperationalState::IdleManual, None, None)
                         .await;
                 }
-                Err(e) => {
-                    let msg = e.to_string();
-                    mgr.set_cla_state(
-                        &cla_name,
-                        ClaOperationalState::IdleManual,
-                        None,
-                        Some(msg.clone()),
-                    )
+            } else if !mgr.is_cla_or_peer_silenced(&cla_name, None).await {
+                mgr.set_cla_state(&cla_name, ClaOperationalState::IdleManual, None, last_err)
                     .await;
-                    mgr.push_console(
-                        &cla_name,
-                        "TNC",
-                        format!("Mercury ARQ connect to {target} failed: {msg}"),
-                    )
-                    .await;
-                }
             }
         });
         Ok(())
@@ -352,6 +526,14 @@ impl ClaRuntimeHandle for MercuryRuntimeHandle {
 
     async fn abort(&self) -> Result<(), String> {
         self.cla.abort().await.map_err(|e| e.to_string())
+    }
+
+    async fn pause(&self) -> Result<(), String> {
+        self.cla.pause().await.map_err(|e| e.to_string())
+    }
+
+    async fn resume(&self) -> Result<(), String> {
+        self.cla.resume().await.map_err(|e| e.to_string())
     }
 
     async fn send_raw_command(&self, cmd: &str) -> Result<(), String> {
@@ -413,6 +595,14 @@ impl ClaRuntimeHandle for LtpRuntimeHandle {
         self.0.abort_active_sessions().await
     }
 
+    async fn pause(&self) -> Result<(), String> {
+        self.0.pause().await
+    }
+
+    async fn resume(&self) -> Result<(), String> {
+        self.0.resume().await
+    }
+
     async fn apply_kiss_hardware(&self, req: KissHardwareRequest) -> Result<(), String> {
         self.0.apply_kiss_hardware(req).await
     }
@@ -462,6 +652,14 @@ impl ClaRuntimeHandle for HqfbpRuntimeHandle {
 
     async fn abort(&self) -> Result<(), String> {
         self.0.abort_burst().await
+    }
+
+    async fn pause(&self) -> Result<(), String> {
+        self.0.pause().await
+    }
+
+    async fn resume(&self) -> Result<(), String> {
+        self.0.resume().await
     }
 
     async fn apply_kiss_hardware(&self, req: KissHardwareRequest) -> Result<(), String> {
@@ -674,8 +872,11 @@ fn spawn_cat_poller(
         let mut client = RigctldClient::new(addr);
         let mut last_online = None;
         let mut last_launch_err: Option<String> = None;
-        let mut backoff = Duration::from_secs(2);
-        let max_backoff = Duration::from_secs(10);
+        let mut backoff = ExponentialBackoff::new(BackoffConfig::with_bounds(
+            Duration::from_secs(2),
+            Duration::from_secs(10),
+            None,
+        ));
         let mut next_delay = Duration::ZERO;
         loop {
             tokio::select! {
@@ -716,11 +917,10 @@ fn spawn_cat_poller(
                     }
                     if snap.online {
                         last_launch_err = None;
-                        backoff = Duration::from_secs(2);
+                        backoff.reset();
                         next_delay = base_interval;
                     } else {
-                        next_delay = backoff;
-                        backoff = (backoff * 2).min(max_backoff);
+                        next_delay = backoff.next_delay().unwrap_or(Duration::from_secs(10));
                     }
                     if last_online != Some(snap.online) {
                         last_online = Some(snap.online);
@@ -769,6 +969,7 @@ async fn init_cla_aux_supervisors(
         } else {
             ConfigTrustSource::WebApi
         };
+        let start_aux_now = cfg.enabled && !cfg.is_scheduled_or_oneshot();
         let sup = Arc::new(ModemProcessSupervisor::with_options(
             cfg.name.clone(),
             modem_cfg.clone(),
@@ -778,7 +979,7 @@ async fn init_cla_aux_supervisors(
             cla_control_probe_addr(cfg),
             "MODEM",
         ));
-        if let Err(e) = sup.ensure_running().await {
+        if start_aux_now && let Err(e) = sup.ensure_running().await {
             warn!(cla = %cfg.name, "Failed to start managed modem process: {e}");
             initial_error = Some(e);
         }
@@ -810,7 +1011,10 @@ async fn init_cla_aux_supervisors(
                     source,
                 )
                 .await;
-            if let Err(e) = sup.ensure_running().await {
+            if cfg.enabled
+                && !cfg.is_scheduled_or_oneshot()
+                && let Err(e) = sup.ensure_running().await
+            {
                 warn!(cla = %cfg.name, "Failed to start managed rigctld process: {e}");
                 console
                     .push(&cfg.name, "CAT", format!("rigctld auto-launch failed: {e}"))
@@ -854,10 +1058,6 @@ pub async fn attach_cla_aux_tasks(
     cla_manager: &ClaManager,
     cancel_rx: watch::Receiver<bool>,
 ) {
-    if !cfg.enabled {
-        return;
-    }
-
     let aux = init_cla_aux_supervisors(
         cfg,
         entry.console.clone(),
@@ -871,8 +1071,10 @@ pub async fn attach_cla_aux_tasks(
     if let Some(err) = aux.initial_error {
         entry.state = ClaOperationalState::Error;
         entry.error_detail = Some(err);
+    } else if !cfg.enabled {
+        entry.state = ClaOperationalState::Disabled;
     } else if aux.modem_supervisor.is_some() {
-        entry.state = if cfg.schedule.is_some() {
+        entry.state = if cfg.is_scheduled_or_oneshot() {
             ClaOperationalState::IdleScheduled
         } else {
             ClaOperationalState::IdleManual
@@ -905,27 +1107,43 @@ pub(crate) fn spawn_linked_coordinator(
     coord.spawn(coord_cancel);
 }
 
-fn parse_schedule_config(sched: &ScheduleConfig) -> Option<ContactSchedule> {
+pub(crate) fn parse_schedule_config(
+    sched: &ScheduleConfig,
+) -> Option<(ContactSchedule, Option<u32>)> {
     match sched {
-        ScheduleConfig::Recurring { cron, duration } => {
-            dtnpm_core::coordinator::cron::CronExpr::parse(cron)
-                .ok()
-                .map(|cron_expr| ContactSchedule::Recurring {
-                    cron: cron_expr,
-                    duration: *duration,
-                })
-        }
-        ScheduleConfig::OneShot { start, end } => {
+        ScheduleConfig::Recurring {
+            cron,
+            duration,
+            max_retries,
+        } => dtnpm_core::coordinator::cron::CronExpr::parse(cron)
+            .ok()
+            .map(|cron_expr| {
+                (
+                    ContactSchedule::Recurring {
+                        cron: cron_expr,
+                        duration: *duration,
+                    },
+                    *max_retries,
+                )
+            }),
+        ScheduleConfig::OneShot {
+            start,
+            end,
+            max_retries,
+        } => {
             let start_dt = start.as_ref().and_then(|s| {
                 time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).ok()
             });
             let end_dt = end.as_ref().and_then(|s| {
                 time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).ok()
             });
-            Some(ContactSchedule::OneShot {
-                start: start_dt,
-                end: end_dt,
-            })
+            Some((
+                ContactSchedule::OneShot {
+                    start: start_dt,
+                    end: end_dt,
+                },
+                *max_retries,
+            ))
         }
     }
 }
@@ -933,18 +1151,25 @@ fn parse_schedule_config(sched: &ScheduleConfig) -> Option<ContactSchedule> {
 #[cfg(feature = "cla-mercury")]
 fn build_mercury_targets(
     mercury_cfg: &dtnpm_core::config::cla::MercuryArqHamConfig,
+    cla_max_retries: Option<u32>,
 ) -> Vec<ContactTarget> {
     let mut targets = Vec::new();
     for p in &mercury_cfg.peers {
         if let Some(ref sched) = p.schedule
-            && let Some(schedule) = parse_schedule_config(sched)
+            && let Some((schedule, sched_retries)) = parse_schedule_config(sched)
         {
             let peer_node = p.effective_node_id().parse().ok();
+            let max_retries = p.max_retries.or(sched_retries).or(cla_max_retries);
             targets.push(ContactTarget {
                 callsign: p.callsign.clone(),
                 node_id: peer_node,
                 schedule,
                 grace_period: mercury_cfg.grace_period.unwrap_or(Duration::from_secs(30)),
+                backoff: BackoffConfig::with_bounds(
+                    Duration::from_secs(2),
+                    Duration::from_secs(60),
+                    max_retries,
+                ),
             });
         }
     }
@@ -1008,6 +1233,7 @@ impl ClaEngineFactory for HamClaEngineFactory {
         let cla_aliases = cfg.effective_aliases();
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let mut coordinator_cmd = None;
+        let mut coordinator_cmds = Vec::new();
         let mut coordinator_status = None;
         let mut pending_tcp_connects: Vec<(Arc<hardy_tcpclv4::Tcpclv4>, std::net::SocketAddr)> =
             Vec::new();
@@ -1045,7 +1271,8 @@ impl ClaEngineFactory for HamClaEngineFactory {
                                 default_peers.push(addr);
                                 self.cla_manager.register_tcp_peer(cla.clone(), addr).await;
                                 if let Some(ref sched) = cfg.schedule
-                                    && let Some(schedule) = parse_schedule_config(sched)
+                                    && let Some((schedule, sched_retries)) =
+                                        parse_schedule_config(sched)
                                 {
                                     let endpoint = Arc::new(AuxProcessEndpointWrapper {
                                         inner: Arc::new(
@@ -1062,16 +1289,23 @@ impl ClaEngineFactory for HamClaEngineFactory {
                                         node_id: None,
                                         schedule,
                                         grace_period: Duration::from_secs(30),
+                                        backoff: BackoffConfig::with_bounds(
+                                            Duration::from_secs(2),
+                                            Duration::from_secs(60),
+                                            sched_retries.or(cfg.max_retries),
+                                        ),
                                     };
                                     let coord = ContactCoordinator::new(endpoint, vec![target]);
-                                    coordinator_cmd = Some(coord.control_handle());
+                                    let ctrl = coord.control_handle();
+                                    coordinator_cmd = Some(ctrl.clone());
+                                    coordinator_cmds.push(ctrl);
                                     coordinator_status = Some(coord.status_receiver());
                                     spawn_linked_coordinator(
                                         coord,
                                         self.global_cancel.clone(),
                                         cancel_rx.clone(),
                                     );
-                                } else {
+                                } else if cfg.enabled {
                                     pending_tcp_connects.push((cla.clone(), addr));
                                 }
                             }
@@ -1113,6 +1347,9 @@ impl ClaEngineFactory for HamClaEngineFactory {
                     monitor_beacons: mercury_cfg.monitor_beacons,
                 };
                 let cla = Arc::new(dtnpm_cla_mercury_arq::MercuryCla::new(m_cfg));
+                if !cfg.enabled {
+                    cla.set_initial_paused(true);
+                }
                 let init = cla.cla_init();
                 for p in &mercury_cfg.peers {
                     let peer_node = p.effective_node_id().parse().ok();
@@ -1120,7 +1357,7 @@ impl ClaEngineFactory for HamClaEngineFactory {
                         .register_contact_peer(p.callsign.clone(), peer_node, cla.clone())
                         .await;
                 }
-                let targets = build_mercury_targets(mercury_cfg);
+                let targets = build_mercury_targets(mercury_cfg, cfg.max_retries);
                 if !targets.is_empty() {
                     let endpoint = Arc::new(AuxProcessEndpointWrapper {
                         inner: cla.clone(),
@@ -1128,7 +1365,9 @@ impl ClaEngineFactory for HamClaEngineFactory {
                         cla_name: cfg.name.clone(),
                     });
                     let coord = ContactCoordinator::new(endpoint, targets);
-                    coordinator_cmd = Some(coord.control_handle());
+                    let ctrl = coord.control_handle();
+                    coordinator_cmd = Some(ctrl.clone());
+                    coordinator_cmds.push(ctrl);
                     coordinator_status = Some(coord.status_receiver());
                     spawn_linked_coordinator(coord, self.global_cancel.clone(), cancel_rx.clone());
                 }
@@ -1161,6 +1400,9 @@ impl ClaEngineFactory for HamClaEngineFactory {
                             .context("Failed to parse LTP CLA configuration")?
                             .ok_or_else(|| anyhow::anyhow!("CLA '{}' type mismatch", cfg.name))?;
                         let cla = Arc::new(dtnpm_cla_ltp_kiss::LtpCla::new(ltp_cfg));
+                        if !cfg.enabled {
+                            cla.set_initial_paused(true);
+                        }
                         let init = cla.cla_init();
                         let handle: Arc<dyn ClaRuntimeHandle> =
                             Arc::new(LtpRuntimeHandle(cla.clone()));
@@ -1177,6 +1419,9 @@ impl ClaEngineFactory for HamClaEngineFactory {
                             hqfbp_cfg.callsign = root_callsign.map(str::to_string);
                         }
                         let cla = Arc::new(dtnpm_cla_hqfbp_kiss::HqfbpCla::new(hqfbp_cfg));
+                        if !cfg.enabled {
+                            cla.set_initial_paused(true);
+                        }
                         let init = cla.cla_init();
                         let handle: Arc<dyn ClaRuntimeHandle> =
                             Arc::new(HqfbpRuntimeHandle(cla.clone()));
@@ -1213,12 +1458,18 @@ impl ClaEngineFactory for HamClaEngineFactory {
             self.cla_manager.clone(),
             inner_observer,
         ));
-        let reg_cla = ObservedCla::wrap_with_aliases(
+        let gate = if cfg.enabled {
+            ClaLifecycleGate::new()
+        } else {
+            ClaLifecycleGate::new_silenced()
+        };
+        let reg_cla = ObservedCla::wrap_with_gate(
             cfg.name.clone(),
             cla_type_name,
             cla_aliases,
             cla,
             observer,
+            gate.clone(),
         );
 
         if let Err(e) = bpa
@@ -1229,21 +1480,60 @@ impl ClaEngineFactory for HamClaEngineFactory {
             anyhow::bail!("Failed to register CLA '{}' on BPA: {e}", cfg.name);
         }
 
+        if !cfg.enabled {
+            for tx in &coordinator_cmds {
+                let _ = tx
+                    .send(dtnpm_core::coordinator::CoordinatorCommand::Disable)
+                    .await;
+            }
+            let _ = handle.disable().await;
+        }
+
         for (tcp_cla, peer_addr) in pending_tcp_connects {
             let mgr = self.cla_manager.clone();
+            let cla_name_owned = cfg.name.clone();
             let global_cancel = self.global_cancel.clone();
             let mut per_cla_rx = cancel_rx.clone();
+            let max_retries = cfg.max_retries;
             tokio::spawn(async move {
-                tokio::select! {
-                    _ = global_cancel.cancelled() => {}
-                    res = per_cla_rx.changed() => {
-                        let _ = res;
+                let mut backoff = ExponentialBackoff::new(BackoffConfig::with_bounds(
+                    Duration::from_secs(1),
+                    Duration::from_secs(60),
+                    max_retries,
+                ));
+                loop {
+                    if mgr
+                        .is_cla_or_peer_silenced(&cla_name_owned, Some(&peer_addr.to_string()))
+                        .await
+                    {
+                        backoff.reset();
+                        break;
                     }
-                    _ = async {
-                        if let Err(e) = mgr.connect_tcp_peer(&tcp_cla, peer_addr).await {
-                            warn!("Hot-registered TCPCLv4 connect to {peer_addr} failed: {e}");
+                    tokio::select! {
+                        _ = global_cancel.cancelled() => break,
+                        res = per_cla_rx.changed() => {
+                            let _ = res;
+                            break;
                         }
-                    } => {}
+                        res = mgr.connect_tcp_peer(&tcp_cla, peer_addr) => {
+                            match res {
+                                Ok(_) => {
+                                    backoff.reset();
+                                    break;
+                                }
+                                Err(e) => {
+                                    warn!("Hot-registered TCPCLv4 connect to {peer_addr} failed: {e}");
+                                    let Some(delay) = backoff.next_delay() else {
+                                        break;
+                                    };
+                                    tokio::select! {
+                                        _ = global_cancel.cancelled() => break,
+                                        _ = tokio::time::sleep(delay) => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             });
         }
@@ -1270,11 +1560,13 @@ impl ClaEngineFactory for HamClaEngineFactory {
             init,
             runtime_handle: handle,
             coordinator_cmd,
+            coordinator_cmds,
             coordinator_status,
             modem_supervisor: aux.modem_supervisor,
             cat_supervisor: aux.cat_supervisor,
             cat_rx: aux.cat_rx,
             cancel_tx: Some(cancel_tx),
+            lifecycle_gate: Some(gate),
             initial_error: aux.initial_error,
         })
     }

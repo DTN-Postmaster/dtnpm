@@ -1,7 +1,12 @@
 # ADR 0014: Dynamic Static Routing, Out-of-the-Box Gateway Peering & TCPCL Contact Coordinator
 
 ## Status
-Accepted
+Accepted (Amended by [ADR 26](0026-cla-lifecycle-invariants-and-lossless-config-persistence.md))
+
+> [!IMPORTANT]
+> **Amended by [ADR 26](0026-cla-lifecycle-invariants-and-lossless-config-persistence.md)**:
+> - Section 3's **Startup Connection** rule is superseded for **scheduled** and **one-shot** TCPCLv4 peers: at daemon startup they must remain dormant (`IDLE_SCHEDULED` / `IDLE_MANUAL`) without dialing unless startup occurs strictly inside an active window (**mid-window catch-up**).
+> - Failed peer dials (scheduled, continuous, or manual `open-window`) must use exponential backoff with jitter, reset on connect or pause/disable, and stop when a bounded window expires.
 
 ## Context
 
@@ -34,7 +39,7 @@ Previously:
     - `bundle-age-required: false` (to prevent bundle rejection on nodes lacking bundle-age extension blocks).
 
 ### 3. TCPCLv4 Session Lifecycle & Contact Coordinator
-- **Startup Connection**: The TCPCLv4 session is initiated automatically upon daemon startup.
+- **Startup Connection**: The TCPCLv4 session is initiated automatically upon daemon startup. *(Superseded for scheduled and one-shot peers by [ADR 26](0026-cla-lifecycle-invariants-and-lossless-config-persistence.md): only continuous/always-on peers dial unconditionally at boot; scheduled/one-shot peers remain dormant unless catching up mid-window.)*
 - **Continuous Healthy Session**: The TCPCL session is kept alive and maintained open continuously as long as the underlying link is healthy.
 - **Scheduled Contact Window (43 minutes)**: TCPCLv4 peering is bound to the station's `ContactCoordinator` with a default recurring cron period of 43 minutes (`*/43 * * * *`). The coordinator acts as a periodic contact probe and recovery mechanism, re-dialing the peer if the connection had dropped.
 - **No On-Demand Dial on Outbox Injection**: Posting a message or file bundle while the TCPCL connection is closed does **not** trigger an automatic immediate dial. In accordance with DTN store-and-forward principles, the bundle is safely queued in the BPA Outbox. Routing may involve alternate hamradio CLAs, or the underlying hamnet link may not yet be established. Forwarding occurs upon the next scheduled contact window or via manual trigger.

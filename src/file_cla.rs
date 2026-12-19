@@ -790,6 +790,7 @@ mod tests {
             },
             policy: None,
             schedule: None,
+            max_retries: None,
             aliases: Vec::new(),
             enabled: true,
             advertise: true,

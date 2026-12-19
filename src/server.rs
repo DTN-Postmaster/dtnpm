@@ -21,8 +21,8 @@ use tracing::{info, warn};
 #[cfg(feature = "cla-file")]
 use crate::file_cla::{FileClaPathRegistry, init_file_cla};
 use dtnpm_core::cla_manager::ClaManager;
-use dtnpm_core::config::{HamConfig, cla::ClaType, cla::ScheduleConfig};
-use dtnpm_core::coordinator::{ContactCoordinator, ContactSchedule, ContactTarget};
+use dtnpm_core::config::{HamConfig, cla::ClaType};
+use dtnpm_core::coordinator::{ContactCoordinator, ContactTarget};
 use dtnpm_core::internal_storage::InternalStorage;
 #[cfg(feature = "web-core")]
 use dtnpm_core::log_buffer::LogBuffer;
@@ -35,13 +35,20 @@ use dtnpm_core::{BpaClient, LocalBpaClient};
 #[cfg(feature = "web-core")]
 use dtnpm_web_core::{ModuleContext, WebBundleInjector, WebModule};
 
+type TcpPeerEntry = (
+    String,
+    Arc<hardy_tcpclv4::Tcpclv4>,
+    Vec<SocketAddr>,
+    Option<u32>,
+);
+
 /// The standalone BPA server instance.
 pub struct HamServer {
     config: HamConfig,
     bpa: Arc<Bpa>,
     service_tracker: ServiceTracker,
     grpc_config: Option<hardy_proto::server::Config>,
-    tcp_peers: Vec<(Arc<hardy_tcpclv4::Tcpclv4>, Vec<SocketAddr>)>,
+    tcp_peers: Vec<TcpPeerEntry>,
     coordinators: Vec<(ContactCoordinator, tokio::sync::watch::Receiver<bool>)>,
     #[cfg(feature = "web-core")]
     web_injector: Option<WebBundleInjector>,
@@ -207,23 +214,12 @@ impl HamServer {
         )));
         for cla_config in config.clas.clone() {
             let cla_config_orig = cla_config.clone();
-            if !cla_config.enabled {
-                info!(
-                    "CLA '{}' is disabled in config; skipping BPA registration",
-                    cla_config.name
-                );
-                cla_manager
-                    .register_managed_cla(dtnpm_core::cla_manager::ManagedClaEntry::from_config(
-                        cla_config_orig,
-                    ))
-                    .await;
-                continue;
-            }
             let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
             let mut cla_coord_handles: Option<(
                 tokio::sync::mpsc::Sender<dtnpm_core::coordinator::CoordinatorCommand>,
                 tokio::sync::watch::Receiver<dtnpm_core::coordinator::CoordinatorWindowStatus>,
             )> = None;
+            let mut cla_coord_cmds = Vec::new();
             let cla_aliases = cla_config.effective_aliases();
             let (cla, init, cla_type_name, runtime_handle): (
                 Arc<dyn Cla>,
@@ -274,45 +270,9 @@ impl HamServer {
                                         cla_manager.register_tcp_peer(cla.clone(), addr).await;
 
                                         if let Some(ref sched) = cla_config.schedule {
-                                            let schedule = match sched {
-                                                ScheduleConfig::Recurring { cron, duration } => {
-                                                    match dtnpm_core::coordinator::cron::CronExpr::parse(cron) {
-                                                        Ok(cron_expr) => Some(ContactSchedule::Recurring {
-                                                            cron: cron_expr,
-                                                            duration: *duration,
-                                                        }),
-                                                        Err(e) => {
-                                                            warn!(
-                                                                "Failed to parse recurring contact cron expression '{}' for TCPCL peer {}: {}",
-                                                                cron, addr, e
-                                                            );
-                                                            None
-                                                        }
-                                                    }
-                                                }
-                                                ScheduleConfig::OneShot { start, end } => {
-                                                    let start_dt = start.as_ref().and_then(|s| {
-                                                        time::OffsetDateTime::parse(
-                                                            s,
-                                                            &time::format_description::well_known::Rfc3339,
-                                                        )
-                                                        .ok()
-                                                    });
-                                                    let end_dt = end.as_ref().and_then(|s| {
-                                                        time::OffsetDateTime::parse(
-                                                            s,
-                                                            &time::format_description::well_known::Rfc3339,
-                                                        )
-                                                        .ok()
-                                                    });
-                                                    Some(ContactSchedule::OneShot {
-                                                        start: start_dt,
-                                                        end: end_dt,
-                                                    })
-                                                }
-                                            };
-
-                                            if let Some(schedule) = schedule {
+                                            if let Some((schedule, sched_retries)) =
+                                                crate::cla_runtime::parse_schedule_config(sched)
+                                            {
                                                 let endpoint = Arc::new(
                                                     crate::cla_runtime::AuxProcessEndpointWrapper {
                                                         inner: Arc::new(
@@ -332,14 +292,24 @@ impl HamServer {
                                                     grace_period: std::time::Duration::from_secs(
                                                         30,
                                                     ),
+                                                    backoff: dtnpm_core::backoff::BackoffConfig::with_bounds(
+                                                        std::time::Duration::from_secs(2),
+                                                        std::time::Duration::from_secs(60),
+                                                        sched_retries.or(cla_config.max_retries),
+                                                    ),
                                                 };
                                                 let coord =
                                                     ContactCoordinator::new(endpoint, vec![target]);
-                                                cla_coord_handles = Some((
-                                                    coord.control_handle(),
-                                                    coord.status_receiver(),
-                                                ));
+                                                let ctrl = coord.control_handle();
+                                                cla_coord_cmds.push(ctrl.clone());
+                                                cla_coord_handles =
+                                                    Some((ctrl, coord.status_receiver()));
                                                 coordinators.push((coord, cancel_rx.clone()));
+                                            } else {
+                                                warn!(
+                                                    "Failed to parse contact schedule for TCPCL peer {}",
+                                                    addr
+                                                );
                                             }
                                         }
                                     }
@@ -352,8 +322,16 @@ impl HamServer {
                                 }
                             }
                         }
-                        if !resolved_peers.is_empty() {
-                            tcp_peers.push((cla.clone(), resolved_peers));
+                        if cla_config.enabled
+                            && cla_config.schedule.is_none()
+                            && !resolved_peers.is_empty()
+                        {
+                            tcp_peers.push((
+                                cla_config.name.clone(),
+                                cla.clone(),
+                                resolved_peers,
+                                cla_config.max_retries,
+                            ));
                         }
                     }
 
@@ -406,6 +384,9 @@ impl HamServer {
                     };
 
                     let cla = Arc::new(dtnpm_cla_mercury_arq::MercuryCla::new(m_cfg));
+                    if !cla_config.enabled {
+                        cla.set_initial_paused(true);
+                    }
                     let init = cla.cla_init();
 
                     let mut targets = Vec::new();
@@ -433,42 +414,15 @@ impl HamServer {
                             .await;
 
                         if let Some(ref sched) = p.schedule {
-                            let schedule = match sched {
-                                ScheduleConfig::Recurring { cron, duration } => {
-                                    let cron_expr =
-                                        dtnpm_core::coordinator::cron::CronExpr::parse(cron)
-                                            .map_err(|e| {
-                                                anyhow::anyhow!(
-                                                    "Invalid cron for peer {}: {e}",
-                                                    p.callsign
-                                                )
-                                            })?;
-                                    ContactSchedule::Recurring {
-                                        cron: cron_expr,
-                                        duration: *duration,
-                                    }
-                                }
-                                ScheduleConfig::OneShot { start, end } => {
-                                    let start_dt = start.as_ref().and_then(|s| {
-                                        time::OffsetDateTime::parse(
-                                            s,
-                                            &time::format_description::well_known::Rfc3339,
+                            let (schedule, sched_retries) =
+                                crate::cla_runtime::parse_schedule_config(sched).ok_or_else(
+                                    || {
+                                        anyhow::anyhow!(
+                                            "Invalid schedule/cron for peer {}",
+                                            p.callsign
                                         )
-                                        .ok()
-                                    });
-                                    let end_dt = end.as_ref().and_then(|s| {
-                                        time::OffsetDateTime::parse(
-                                            s,
-                                            &time::format_description::well_known::Rfc3339,
-                                        )
-                                        .ok()
-                                    });
-                                    ContactSchedule::OneShot {
-                                        start: start_dt,
-                                        end: end_dt,
-                                    }
-                                }
-                            };
+                                    },
+                                )?;
                             targets.push(ContactTarget {
                                 callsign: p.callsign.clone(),
                                 node_id: peer_node,
@@ -476,6 +430,11 @@ impl HamServer {
                                 grace_period: mercury_cfg
                                     .grace_period
                                     .unwrap_or(std::time::Duration::from_secs(30)),
+                                backoff: dtnpm_core::backoff::BackoffConfig::with_bounds(
+                                    std::time::Duration::from_secs(2),
+                                    std::time::Duration::from_secs(60),
+                                    p.max_retries.or(sched_retries).or(cla_config.max_retries),
+                                ),
                             });
                         }
                     }
@@ -487,7 +446,9 @@ impl HamServer {
                             cla_name: cla_config.name.clone(),
                         });
                         let coord = ContactCoordinator::new(endpoint, targets);
-                        cla_coord_handles = Some((coord.control_handle(), coord.status_receiver()));
+                        let ctrl = coord.control_handle();
+                        cla_coord_cmds.push(ctrl.clone());
+                        cla_coord_handles = Some((ctrl, coord.status_receiver()));
                         coordinators.push((coord, cancel_rx.clone()));
                     }
 
@@ -539,6 +500,9 @@ impl HamServer {
                                 cla_config.name, ltp_cfg.engine_id
                             );
                             let cla = Arc::new(dtnpm_cla_ltp_kiss::LtpCla::new(ltp_cfg));
+                            if !cla_config.enabled {
+                                cla.set_initial_paused(true);
+                            }
                             let init = cla.cla_init();
                             let runtime_handle: Arc<
                                 dyn dtnpm_core::cla_supervisor::ClaRuntimeHandle,
@@ -560,6 +524,9 @@ impl HamServer {
                                 })?;
                             info!("Initializing HQFBP CLA '{}'", cla_config.name);
                             let cla = Arc::new(dtnpm_cla_hqfbp_kiss::HqfbpCla::new(hqfbp_cfg));
+                            if !cla_config.enabled {
+                                cla.set_initial_paused(true);
+                            }
                             let init = cla.cla_init();
                             let runtime_handle: Arc<
                                 dyn dtnpm_core::cla_supervisor::ClaRuntimeHandle,
@@ -605,18 +572,26 @@ impl HamServer {
             let observer: Arc<dyn dtnpm_core::cla_observer::PeerObserver> = Arc::new(
                 crate::cla_runtime::ClaProgressObserver::new(cla_manager.clone(), inner_observer),
             );
-            let cla: Arc<dyn Cla> = dtnpm_core::cla_observer::ObservedCla::wrap_with_aliases(
+            let gate = if cla_config.enabled {
+                dtnpm_core::cla_observer::ClaLifecycleGate::new()
+            } else {
+                dtnpm_core::cla_observer::ClaLifecycleGate::new_silenced()
+            };
+            let cla: Arc<dyn Cla> = dtnpm_core::cla_observer::ObservedCla::wrap_with_gate(
                 cla_config.name.clone(),
                 cla_type_name,
                 cla_aliases,
                 cla,
                 observer,
+                gate.clone(),
             );
 
             builder = builder.cla(cla_config.name.clone(), cla, None, init);
             let mut managed_entry =
                 dtnpm_core::cla_manager::ManagedClaEntry::from_config(cla_config_orig.clone());
-            managed_entry.runtime_handle = Some(runtime_handle);
+            managed_entry.runtime_handle = Some(runtime_handle.clone());
+            managed_entry.coordinator_cmds = cla_coord_cmds.clone();
+            managed_entry.lifecycle_gate = Some(gate);
             if let Some((coord_cmd, coord_status)) = cla_coord_handles {
                 managed_entry.coordinator_cmd = Some(coord_cmd);
                 managed_entry.coordinator_status = Some(coord_status);
@@ -631,6 +606,14 @@ impl HamServer {
             )
             .await;
             cla_manager.register_managed_cla(managed_entry).await;
+            if !cla_config.enabled {
+                for tx in &cla_coord_cmds {
+                    let _ = tx
+                        .send(dtnpm_core::coordinator::CoordinatorCommand::Disable)
+                        .await;
+                }
+                let _ = runtime_handle.disable().await;
+            }
         }
 
         cla_manager
@@ -855,6 +838,7 @@ impl HamServer {
     pub async fn run(mut self) -> anyhow::Result<()> {
         info!("Starting DTN Postmaster (dtnpm) BPA server");
         self.bpa.start(true).await;
+        self.cla_manager.enforce_disabled_runtime_handles().await;
 
         // Register permanent built-in Echo service (with automatic traceback return routing)
         let echo_service = Arc::new(crate::echo::DtnpmEchoService::new());
@@ -926,28 +910,43 @@ impl HamServer {
             );
         }
 
-        for (cla, addrs) in &self.tcp_peers {
+        for (cla_name, cla, addrs, max_retries) in &self.tcp_peers {
             for peer_addr in addrs {
                 let peer_addr = *peer_addr;
                 let cla = cla.clone();
+                let cla_name = cla_name.clone();
                 let cla_manager = self.cla_manager.clone();
                 let cancel = self.tasks.cancel_token().clone();
+                let max_retries = *max_retries;
                 hardy_async::spawn!(self.tasks, "tcpcl_peer_connector", async move {
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                    let mut retry_delay = std::time::Duration::from_secs(1);
-                    const MAX_STARTUP_RETRIES: usize = 5;
-                    let mut attempts = 0;
+                    let mut backoff = dtnpm_core::backoff::ExponentialBackoff::new(
+                        dtnpm_core::backoff::BackoffConfig::with_bounds(
+                            std::time::Duration::from_secs(1),
+                            std::time::Duration::from_secs(60),
+                            max_retries,
+                        ),
+                    );
 
                     loop {
+                        if cla_manager
+                            .is_cla_or_peer_silenced(&cla_name, Some(&peer_addr.to_string()))
+                            .await
+                        {
+                            backoff.reset();
+                            break;
+                        }
                         tokio::select! {
                             _ = cancel.cancelled() => break,
                             res = cla_manager.connect_tcp_peer(&cla, peer_addr) => {
                                 match res {
                                     Ok(true) => {
+                                        backoff.reset();
                                         info!("Successfully connected to TCPCL peer {}", peer_addr);
                                         break;
                                     }
                                     Ok(false) => {
+                                        backoff.reset();
                                         tracing::debug!(
                                             "TCPCL peer {} already has an active session; skipping startup dial",
                                             peer_addr
@@ -955,31 +954,26 @@ impl HamServer {
                                         break;
                                     }
                                     Err(e) => {
-                                        attempts += 1;
-                                        if attempts >= MAX_STARTUP_RETRIES {
+                                        let Some(retry_delay) = backoff.next_delay() else {
                                             tracing::info!(
-                                                "TCPCL startup dialing to {} reached max attempts ({}); deferring to coordinator schedule.",
+                                                "TCPCL startup dialing to {} reached max_retries ({}); stopping retries.",
                                                 peer_addr,
-                                                attempts
+                                                backoff.attempts()
                                             );
                                             break;
-                                        }
+                                        };
                                         tracing::debug!(
-                                            "TCPCL connect to {} failed ({}), retrying in {:?} (attempt {}/{})...",
+                                            "TCPCL connect to {} failed ({}), retrying in {:?}...",
                                             peer_addr,
                                             e,
-                                            retry_delay,
-                                            attempts,
-                                            MAX_STARTUP_RETRIES
+                                            retry_delay
                                         );
+                                        tokio::select! {
+                                            _ = cancel.cancelled() => break,
+                                            _ = tokio::time::sleep(retry_delay) => {}
+                                        }
                                     }
                                 }
-                            }
-                        }
-                        tokio::select! {
-                            _ = cancel.cancelled() => break,
-                            _ = tokio::time::sleep(retry_delay) => {
-                                retry_delay = (retry_delay * 2).min(std::time::Duration::from_secs(15));
                             }
                         }
                     }
