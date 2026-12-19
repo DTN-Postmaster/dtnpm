@@ -818,3 +818,391 @@ outbox = "{}"
 
     running.shutdown().await;
 }
+
+#[cfg(feature = "cla-hqfbp")]
+#[tokio::test]
+async fn test_scheduled_hqfbp_starts_dormant_obeys_pause_disable_enable_and_opportunistic_window() {
+    use std::time::Duration;
+
+    // Hold the UDP bind port to prove scheduled HQFBP starts strictly dormant outside a window.
+    let occupied = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let bind_addr = occupied.local_addr().unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("config.toml");
+    let initial_toml = format!(
+        r#"# Scheduled HQFBP station config
+callsign = "STATA"
+node-id = "dtn://stata/"
+
+[storage]
+in-memory = true
+
+[grpc]
+enabled = false
+
+[[clas]]
+# Scheduled HQFBP — must remain dormant outside its cron window
+name = "hqfbp-sched"
+type = "hqfbp"
+enabled = true
+grace-period = "0s"
+
+[clas.transport]
+type = "udp"
+bind-addr = "{bind_addr}"
+
+[[clas.peers]]
+callsign = "STATB"
+node-id = "dtn://statb/"
+
+[clas.schedule]
+type = "recurring"
+cron = "0 0 1 1 *"
+duration = "1m"
+"#
+    );
+    std::fs::write(&cfg_path, &initial_toml).unwrap();
+
+    let cfg = HamConfig::load(Some(&cfg_path)).unwrap();
+    let server = HamServer::new(cfg).await.unwrap();
+    let mgr = server.cla_manager();
+    let tracker = server.service_tracker();
+    let running = common::RunningHamServer::spawn(server);
+    wait_for_server_started(&tracker).await;
+
+    // 1. Starts dormant outside the cron window with ContactCoordinator wired.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let item = loop {
+        let overview = mgr.list_clas_overview().await;
+        if let Some(found) = overview.clas.into_iter().find(|c| c.name == "hqfbp-sched")
+            && found.window.next_window_utc.is_some()
+        {
+            break found;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for scheduled HQFBP coordinator status"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(item.state, ClaOperationalState::IdleScheduled);
+    assert!(
+        !item.tnc.online,
+        "scheduled HQFBP must be offline outside window"
+    );
+    assert_eq!(item.window.mode, "scheduled");
+    assert!(!item.window.suspended);
+
+    // 2. Runtime-only pause & resume must NOT modify config.toml and must keep CLA dormant.
+    mgr.pause_cla("hqfbp-sched").await.unwrap();
+    assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), initial_toml);
+    let paused_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let item = mgr
+            .list_clas_overview()
+            .await
+            .clas
+            .into_iter()
+            .find(|c| c.name == "hqfbp-sched")
+            .unwrap();
+        if item.window.suspended {
+            assert_eq!(item.state, ClaOperationalState::PausedByUser);
+            assert!(!item.tnc.online);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < paused_deadline,
+            "timed out waiting for HQFBP coordinator suspension on pause"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let resumed = mgr.resume_cla("hqfbp-sched").await.unwrap();
+    assert_eq!(resumed, ClaOperationalState::IdleScheduled);
+    assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), initial_toml);
+    let resumed_item = mgr
+        .list_clas_overview()
+        .await
+        .clas
+        .into_iter()
+        .find(|c| c.name == "hqfbp-sched")
+        .unwrap();
+    assert!(
+        !resumed_item.tnc.online,
+        "resuming scheduled HQFBP outside window must remain dormant"
+    );
+
+    // 3. Persisted disable & enable preserve user comments and remain dormant outside window.
+    mgr.disable_cla("hqfbp-sched").await.unwrap();
+    let after_disable = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(after_disable.contains("# Scheduled HQFBP station config"));
+    assert!(!HamConfig::load(Some(&cfg_path)).unwrap().clas[0].enabled);
+
+    let enabled_state = mgr.enable_cla("hqfbp-sched").await.unwrap();
+    assert_eq!(enabled_state, ClaOperationalState::IdleScheduled);
+    assert!(HamConfig::load(Some(&cfg_path)).unwrap().clas[0].enabled);
+    let enabled_item = mgr
+        .list_clas_overview()
+        .await
+        .clas
+        .into_iter()
+        .find(|c| c.name == "hqfbp-sched")
+        .unwrap();
+    assert!(
+        !enabled_item.tnc.online,
+        "enabling scheduled HQFBP outside window must remain dormant"
+    );
+
+    // Wait until coordinator exits suspended state after enable.
+    let unsuspended_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let item = mgr
+            .list_clas_overview()
+            .await
+            .clas
+            .into_iter()
+            .find(|c| c.name == "hqfbp-sched")
+            .unwrap();
+        if !item.window.suspended {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < unsuspended_deadline,
+            "timed out waiting for HQFBP coordinator to resume after enable"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // 4. Release occupied port and trigger an opportunistic window via ContactCoordinator.
+    drop(occupied);
+    mgr.open_window("hqfbp-sched", None, Duration::from_millis(300), false)
+        .await
+        .unwrap();
+    wait_for_cla_online(&mgr, "hqfbp-sched", true).await;
+
+    // 5. Window expiry unconditionally closes transport and releases the UDP port.
+    wait_for_cla_online(&mgr, "hqfbp-sched", false).await;
+    let rebound = tokio::net::UdpSocket::bind(bind_addr).await;
+    assert!(
+        rebound.is_ok(),
+        "scheduled HQFBP must release UDP socket after contact window expiry"
+    );
+    drop(rebound);
+
+    running.shutdown().await;
+}
+
+#[cfg(feature = "cla-hqfbp")]
+#[tokio::test]
+async fn test_scheduled_hqfbp_oneshot_mid_window_catchup_and_disabled_suppression() {
+    let occupied_disabled = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let disabled_bind_addr = occupied_disabled.local_addr().unwrap();
+
+    let now = time::OffsetDateTime::now_utc();
+    let start_str = (now - time::Duration::seconds(2))
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let end_str = (now + time::Duration::milliseconds(450))
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("config.toml");
+    let toml = format!(
+        r#"callsign = "STATA"
+node-id = "dtn://stata/"
+
+[storage]
+in-memory = true
+
+[grpc]
+enabled = false
+
+[[clas]]
+name = "hqfbp-catchup"
+type = "hqfbp"
+enabled = true
+grace-period = "0s"
+
+[clas.transport]
+type = "udp"
+bind-addr = "127.0.0.1:0"
+
+[clas.schedule]
+type = "one-shot"
+start = "{start_str}"
+end = "{end_str}"
+
+[[clas]]
+name = "hqfbp-disabled-midwindow"
+type = "hqfbp"
+enabled = false
+grace-period = "0s"
+
+[clas.transport]
+type = "udp"
+bind-addr = "{disabled_bind_addr}"
+
+[clas.schedule]
+type = "one-shot"
+start = "{start_str}"
+end = "{end_str}"
+"#
+    );
+    std::fs::write(&cfg_path, toml).unwrap();
+
+    let cfg = HamConfig::load(Some(&cfg_path)).unwrap();
+    let server = HamServer::new(cfg).await.unwrap();
+    let mgr = server.cla_manager();
+    let tracker = server.service_tracker();
+    let running = common::RunningHamServer::spawn(server);
+    wait_for_server_started(&tracker).await;
+
+    // 1. Enabled scheduled HQFBP joins the in-progress one-shot window, then stops at expiry.
+    wait_for_cla_online(&mgr, "hqfbp-catchup", true).await;
+    wait_for_cla_online(&mgr, "hqfbp-catchup", false).await;
+
+    // 2. Disabled scheduled HQFBP never activates even mid-window.
+    let disabled = mgr
+        .list_clas_overview()
+        .await
+        .clas
+        .into_iter()
+        .find(|c| c.name == "hqfbp-disabled-midwindow")
+        .unwrap();
+    assert_eq!(disabled.state, ClaOperationalState::Disabled);
+    assert!(!disabled.tnc.online);
+
+    drop(occupied_disabled);
+    running.shutdown().await;
+}
+
+#[cfg(feature = "cla-hqfbp")]
+#[tokio::test]
+async fn test_scheduled_hqfbp_hot_registration_and_six_field_cron_rejection() {
+    use dtnpm_core::config::cla::{ClaConfig, ClaType, ScheduleConfig};
+    use std::time::Duration;
+
+    // 1. 6-field cron expression on HQFBP CLA must fail fast at HamServer::new.
+    let dir = tempfile::tempdir().unwrap();
+    let bad_cfg_path = dir.path().join("bad_cron.toml");
+    std::fs::write(
+        &bad_cfg_path,
+        r#"callsign = "STATA"
+node-id = "dtn://stata/"
+
+[storage]
+in-memory = true
+
+[grpc]
+enabled = false
+
+[[clas]]
+name = "hqfbp-bad-cron"
+type = "hqfbp"
+enabled = true
+
+[clas.transport]
+type = "udp"
+bind-addr = "127.0.0.1:0"
+
+[clas.schedule]
+type = "recurring"
+cron = "0 */15 * * * *"
+duration = "1m"
+"#,
+    )
+    .unwrap();
+    let bad_cfg = HamConfig::load(Some(&bad_cfg_path)).unwrap();
+    assert!(
+        HamServer::new(bad_cfg).await.is_err(),
+        "6-field cron expression on scheduled HQFBP CLA must be rejected"
+    );
+
+    // 2. Hot-registering a scheduled HQFBP CLA via ClaManager::upsert_cla wires ContactCoordinator
+    //    and preserves dormant startup outside the window.
+    let base_cfg_path = dir.path().join("base.toml");
+    std::fs::write(
+        &base_cfg_path,
+        r#"callsign = "STATA"
+node-id = "dtn://stata/"
+
+[storage]
+in-memory = true
+
+[grpc]
+enabled = false
+"#,
+    )
+    .unwrap();
+    let base_cfg = HamConfig::load(Some(&base_cfg_path)).unwrap();
+    let server = HamServer::new(base_cfg).await.unwrap();
+    let mgr = server.cla_manager();
+    let tracker = server.service_tracker();
+    let running = common::RunningHamServer::spawn(server);
+    wait_for_server_started(&tracker).await;
+
+    let occupied = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let bind_addr = occupied.local_addr().unwrap();
+
+    let hot_cfg = ClaConfig {
+        name: "hqfbp-hot".to_string(),
+        enabled: true,
+        advertise: true,
+        cla_type: ClaType::Other {
+            cla_type: "hqfbp".to_string(),
+            config: serde_json::json!({
+                "grace-period": "0s",
+                "transport": {
+                    "type": "udp",
+                    "bind-addr": bind_addr.to_string(),
+                }
+            }),
+        },
+        policy: None,
+        schedule: Some(ScheduleConfig::Recurring {
+            cron: "0 0 1 1 *".to_string(),
+            duration: Duration::from_secs(60),
+            max_retries: Some(2),
+        }),
+        max_retries: None,
+        aliases: Vec::new(),
+        modem_process: None,
+        cat_control: None,
+    };
+
+    mgr.upsert_cla(hot_cfg, true, false).await.unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let item = loop {
+        if let Some(found) = mgr
+            .list_clas_overview()
+            .await
+            .clas
+            .into_iter()
+            .find(|c| c.name == "hqfbp-hot")
+            && found.window.next_window_utc.is_some()
+        {
+            break found;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for hot-registered HQFBP coordinator"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(item.state, ClaOperationalState::IdleScheduled);
+    assert!(!item.tnc.online);
+    assert_eq!(item.window.mode, "scheduled");
+
+    // Release port, open opportunistic window, verify online -> offline transition.
+    drop(occupied);
+    mgr.open_window("hqfbp-hot", None, Duration::from_millis(250), false)
+        .await
+        .unwrap();
+    wait_for_cla_online(&mgr, "hqfbp-hot", true).await;
+    wait_for_cla_online(&mgr, "hqfbp-hot", false).await;
+
+    running.shutdown().await;
+}

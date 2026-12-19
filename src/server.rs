@@ -518,7 +518,7 @@ impl HamServer {
                         }
                         #[cfg(feature = "cla-hqfbp")]
                         "hqfbp" => {
-                            let hqfbp_cfg = cla_config
+                            let mut hqfbp_cfg = cla_config
                                 .cla_type
                                 .parse_as::<dtnpm_cla_hqfbp_kiss::Config>("hqfbp")
                                 .context("Failed to parse HQFBP CLA configuration")?
@@ -528,12 +528,42 @@ impl HamServer {
                                         cla_config.name
                                     )
                                 })?;
+                            if hqfbp_cfg.callsign.is_none() {
+                                hqfbp_cfg.callsign = config.callsign.clone();
+                            }
+                            let targets = crate::cla_runtime::build_hqfbp_targets(
+                                &hqfbp_cfg,
+                                cla_config.schedule.as_ref(),
+                                cla_config.max_retries,
+                            )
+                            .with_context(|| {
+                                format!(
+                                    "Failed to build contact schedule for HQFBP CLA '{}'",
+                                    cla_config.name
+                                )
+                            })?;
                             info!("Initializing HQFBP CLA '{}'", cla_config.name);
                             let cla = Arc::new(dtnpm_cla_hqfbp_kiss::HqfbpCla::new(hqfbp_cfg));
+                            if !targets.is_empty() {
+                                cla.set_contact_gated(true);
+                            }
                             if !cla_config.enabled {
                                 cla.set_initial_paused(true);
                             }
                             let init = cla.cla_init();
+                            if !targets.is_empty() {
+                                let endpoint =
+                                    Arc::new(crate::cla_runtime::AuxProcessEndpointWrapper {
+                                        inner: cla.clone(),
+                                        cla_manager: cla_manager.clone(),
+                                        cla_name: cla_config.name.clone(),
+                                    });
+                                let coord = ContactCoordinator::new(endpoint, targets);
+                                let ctrl = coord.control_handle();
+                                cla_coord_cmds.push(ctrl.clone());
+                                cla_coord_handles = Some((ctrl, coord.status_receiver()));
+                                coordinators.push((coord, cancel_rx.clone()));
+                            }
                             let runtime_handle: Arc<
                                 dyn dtnpm_core::cla_supervisor::ClaRuntimeHandle,
                             > = Arc::new(crate::cla_runtime::HqfbpRuntimeHandle(cla.clone()));

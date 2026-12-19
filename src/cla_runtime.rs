@@ -1986,6 +1986,51 @@ fn build_mercury_targets(
     targets
 }
 
+#[cfg(feature = "cla-hqfbp")]
+pub(crate) fn build_hqfbp_targets(
+    hqfbp_cfg: &dtnpm_cla_hqfbp_kiss::Config,
+    schedule_cfg: Option<&ScheduleConfig>,
+    cla_max_retries: Option<u32>,
+) -> anyhow::Result<Vec<ContactTarget>> {
+    let Some(sched) = schedule_cfg else {
+        return Ok(Vec::new());
+    };
+    let (schedule, sched_retries) = parse_schedule_config(sched).ok_or_else(|| {
+        anyhow::anyhow!(
+            "Invalid schedule/cron expression for HQFBP CLA (expected 5-field cron or one-shot)"
+        )
+    })?;
+
+    let (callsign, node_id) = match hqfbp_cfg.peers.as_slice() {
+        [single] => {
+            let resolved_node = single.node_id.clone().or_else(|| {
+                let normalized = single.callsign.trim().to_ascii_lowercase();
+                if normalized.is_empty()
+                    || dtnpm_cla_hqfbp_kiss::is_broadcast_callsign(&single.callsign)
+                {
+                    None
+                } else {
+                    format!("dtn://{normalized}/").parse().ok()
+                }
+            });
+            (single.callsign.clone(), resolved_node)
+        }
+        _ => (dtnpm_cla_hqfbp_kiss::BROADCAST_CALLSIGN.to_string(), None),
+    };
+
+    Ok(vec![ContactTarget {
+        callsign,
+        node_id,
+        schedule,
+        grace_period: hqfbp_cfg.grace_period.unwrap_or(Duration::from_secs(30)),
+        backoff: BackoffConfig::with_bounds(
+            Duration::from_secs(2),
+            Duration::from_secs(60),
+            sched_retries.or(cla_max_retries),
+        ),
+    }])
+}
+
 /// Dynamic CLA engine factory used by `ClaManager` for hot-creating/updating CLAs via WebUI/API.
 pub struct HamClaEngineFactory {
     bpa: Arc<OnceCell<Arc<Bpa>>>,
@@ -2045,6 +2090,7 @@ impl ClaEngineFactory for HamClaEngineFactory {
         let mut coordinator_cmd = None;
         let mut coordinator_cmds = Vec::new();
         let mut coordinator_status = None;
+        let mut pending_coordinators: Vec<ContactCoordinator> = Vec::new();
         let mut pending_tcp_connects: Option<(Arc<ManagedTcpclv4Cla>, Vec<std::net::SocketAddr>)> =
             None;
         let gate = if cfg.enabled {
@@ -2096,11 +2142,7 @@ impl ClaEngineFactory for HamClaEngineFactory {
                                     coordinator_cmd = Some(ctrl.clone());
                                     coordinator_cmds.push(ctrl);
                                     coordinator_status = Some(coord.status_receiver());
-                                    spawn_linked_coordinator(
-                                        coord,
-                                        self.global_cancel.clone(),
-                                        cancel_rx.clone(),
-                                    );
+                                    pending_coordinators.push(coord);
                                 }
                             }
                         }
@@ -2178,7 +2220,7 @@ impl ClaEngineFactory for HamClaEngineFactory {
                     coordinator_cmd = Some(ctrl.clone());
                     coordinator_cmds.push(ctrl);
                     coordinator_status = Some(coord.status_receiver());
-                    spawn_linked_coordinator(coord, self.global_cancel.clone(), cancel_rx.clone());
+                    pending_coordinators.push(coord);
                 }
                 let handle: Arc<dyn ClaRuntimeHandle> = Arc::new(MercuryRuntimeHandle {
                     cla: cla.clone(),
@@ -2227,11 +2269,35 @@ impl ClaEngineFactory for HamClaEngineFactory {
                         if hqfbp_cfg.callsign.is_none() {
                             hqfbp_cfg.callsign = root_callsign.map(str::to_string);
                         }
+                        let targets =
+                            build_hqfbp_targets(&hqfbp_cfg, cfg.schedule.as_ref(), cfg.max_retries)
+                                .with_context(|| {
+                                    format!(
+                                        "Failed to build contact schedule for HQFBP CLA '{}'",
+                                        cfg.name
+                                    )
+                                })?;
                         let cla = Arc::new(dtnpm_cla_hqfbp_kiss::HqfbpCla::new(hqfbp_cfg));
+                        if !targets.is_empty() {
+                            cla.set_contact_gated(true);
+                        }
                         if !cfg.enabled {
                             cla.set_initial_paused(true);
                         }
                         let init = cla.cla_init();
+                        if !targets.is_empty() {
+                            let endpoint = Arc::new(AuxProcessEndpointWrapper {
+                                inner: cla.clone(),
+                                cla_manager: self.cla_manager.clone(),
+                                cla_name: cfg.name.clone(),
+                            });
+                            let coord = ContactCoordinator::new(endpoint, targets);
+                            let ctrl = coord.control_handle();
+                            coordinator_cmd = Some(ctrl.clone());
+                            coordinator_cmds.push(ctrl);
+                            coordinator_status = Some(coord.status_receiver());
+                            pending_coordinators.push(coord);
+                        }
                         let handle: Arc<dyn ClaRuntimeHandle> =
                             Arc::new(HqfbpRuntimeHandle(cla.clone()));
                         (cla, init, "hqfbp", handle)
@@ -2299,6 +2365,10 @@ impl ClaEngineFactory for HamClaEngineFactory {
                     .await;
             }
             let _ = handle.disable().await;
+        }
+
+        for coord in pending_coordinators {
+            spawn_linked_coordinator(coord, self.global_cancel.clone(), cancel_rx.clone());
         }
 
         if let Some((managed_cla, peer_addrs)) = pending_tcp_connects {
@@ -2405,5 +2475,87 @@ impl ClaEngineFactory for HamClaEngineFactory {
             lifecycle_gate: Some(gate),
             initial_error: aux.initial_error,
         })
+    }
+}
+
+#[cfg(all(test, feature = "cla-hqfbp"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_build_hqfbp_targets_schedule_modes_and_cron_validation() {
+        let mut cfg = dtnpm_cla_hqfbp_kiss::Config::default();
+
+        // No schedule -> continuous mode (zero targets).
+        let none_targets = build_hqfbp_targets(&cfg, None, None).unwrap();
+        assert!(none_targets.is_empty());
+
+        // Valid 5-field recurring cron with zero peers -> broadcast CQ target.
+        let valid_sched = ScheduleConfig::Recurring {
+            cron: "*/15 * * * *".to_string(),
+            duration: Duration::from_secs(180),
+            max_retries: Some(3),
+        };
+        let cq_targets = build_hqfbp_targets(&cfg, Some(&valid_sched), Some(5)).unwrap();
+        assert_eq!(cq_targets.len(), 1);
+        assert_eq!(
+            cq_targets[0].callsign,
+            dtnpm_cla_hqfbp_kiss::BROADCAST_CALLSIGN
+        );
+        assert!(cq_targets[0].node_id.is_none());
+        assert_eq!(cq_targets[0].grace_period, Duration::from_secs(30));
+        assert_eq!(cq_targets[0].backoff.max_retries, Some(3));
+
+        // 6-field sub-minute cron must be rejected cleanly.
+        let invalid_sched = ScheduleConfig::Recurring {
+            cron: "0 */15 * * * *".to_string(),
+            duration: Duration::from_secs(180),
+            max_retries: None,
+        };
+        assert!(build_hqfbp_targets(&cfg, Some(&invalid_sched), None).is_err());
+
+        // Single configured peer without explicit node_id -> defaults to dtn://<callsign>/ and uses grace_period.
+        cfg.grace_period = Some(Duration::from_secs(10));
+        cfg.peers.push(dtnpm_cla_hqfbp_kiss::PeerConfig {
+            callsign: "STATB".to_string(),
+            node_id: None,
+            address: None,
+            encodings: None,
+        });
+        let single_targets = build_hqfbp_targets(&cfg, Some(&valid_sched), Some(5)).unwrap();
+        assert_eq!(single_targets.len(), 1);
+        assert_eq!(single_targets[0].callsign, "STATB");
+        assert_eq!(
+            single_targets[0].node_id.as_ref().map(ToString::to_string),
+            Some("dtn://statb/".to_string())
+        );
+        assert_eq!(single_targets[0].grace_period, Duration::from_secs(10));
+
+        // Multiple configured peers -> broadcast CQ target with CLA-level max_retries fallback.
+        cfg.peers.push(dtnpm_cla_hqfbp_kiss::PeerConfig {
+            callsign: "STATC".to_string(),
+            node_id: Some("dtn://statc/".parse().unwrap()),
+            address: None,
+            encodings: None,
+        });
+        let oneshot = ScheduleConfig::OneShot {
+            start: Some("2026-01-01T00:00:00Z".to_string()),
+            end: Some("2026-01-01T00:05:00Z".to_string()),
+            max_retries: None,
+        };
+        let multi_targets = build_hqfbp_targets(&cfg, Some(&oneshot), Some(4)).unwrap();
+        assert_eq!(multi_targets.len(), 1);
+        assert_eq!(
+            multi_targets[0].callsign,
+            dtnpm_cla_hqfbp_kiss::BROADCAST_CALLSIGN
+        );
+        assert_eq!(multi_targets[0].backoff.max_retries, Some(4));
+        assert!(matches!(
+            multi_targets[0].schedule,
+            ContactSchedule::OneShot {
+                start: Some(_),
+                end: Some(_)
+            }
+        ));
     }
 }

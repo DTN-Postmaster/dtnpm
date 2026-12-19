@@ -1,7 +1,7 @@
 # ADR 8: Mercury Connected CLA and Shared Contact Coordinator
 
 ## Status
-Accepted (Amended by [ADR 26](0026-cla-lifecycle-invariants-and-lossless-config-persistence.md))
+Accepted (Amended by [ADR 26](0026-cla-lifecycle-invariants-and-lossless-config-persistence.md) and P2-06 reconciliation: 5-field minute-granularity cron & `dtnpm-cla-hqfbp-kiss` `ContactCoordinator` integration)
 
 > [!IMPORTANT]
 > **Amended by [ADR 26](0026-cla-lifecycle-invariants-and-lossless-config-persistence.md)**:
@@ -17,22 +17,22 @@ Furthermore, the RADIANT project proposal specifies that node identifiers for am
 
 ## Decisions
 
-### 1. Dedicated CLA Crate: `hardy-mercury-cla`
-A dedicated crate `mercury-cla/` (package `hardy-mercury-cla`) implements the execution endpoint for Mercury's connected ARQ mode:
+### 1. Dedicated CLA Crate: `dtnpm-cla-mercury-arq`
+A dedicated crate `dtnpm-cla-mercury-arq` (originally `mercury-cla/` / `hardy-mercury-cla`) implements the execution endpoint for Mercury's connected ARQ mode:
 - **Control Interface (TCP 8300)**: Issues `CONNECT <my_callsign> <peer_callsign>` and `DISCONNECT` commands; monitors for status responses (`CONNECTED <my_call> <peer_call> <bps>`, `DISCONNECTED`).
 - **Data Interface (TCP 8301)**: Carries bundle traffic.
 - **Wire Framing**: 4-byte big-endian `u32` length-prefixed raw CBOR bundles (`[Length: 4 bytes][Bundle CBOR]`).
 - **Bidirectional Transfer**: Operates full-duplex session handling—allowing concurrent transmission and reception over the ARQ data stream while connected.
 
 ### 2. Reusable `ContactCoordinator`
-A shared `ContactCoordinator` module is introduced in `dtn-hdy-ham/src/coordinator/`:
-- **Execution Endpoint Separation**: The CLA acts as a pure execution endpoint (`connect_peer`, `disconnect_peer`, `send_bundle`). The coordinator orchestrates the contact lifecycle.
-- **Timing Engine**: Supports recurring contacts (5- or 6-field `cron` expressions with a `duration`) and `one-shot` scheduled windows (`start` and `end` timestamps).
+A shared `ContactCoordinator` module in `dtnpm-core/src/coordinator/` (originally introduced in `dtn-hdy-ham/src/coordinator/`):
+- **Execution Endpoint Separation**: The CLA acts as a pure execution endpoint (`ContactExecutionEndpoint`: `start_contact`, `end_contact`, `is_active`). The coordinator orchestrates the contact lifecycle.
+- **Timing Engine**: Supports recurring contacts (5-field minute-granularity `cron` expressions plus `@` shortcuts, paired with a `duration`; 6-field sub-minute expressions are explicitly rejected) and `one-shot` scheduled windows (`start` and `end` timestamps).
 - **Graceful Teardown with Hard Backstop**:
-  - `grace-period` (e.g. 30s): Allows the in-flight bundle transmission to complete over the ARQ channel after the contact duration expires before issuing `DISCONNECT`.
+  - `grace-period` (e.g. 30s): Allows the in-flight bundle transmission to complete before issuing teardown/disconnect.
   - `idle-timeout` (e.g. 20s): Closes the session early if both TX and RX queues remain idle, freeing the radio frequency.
-- **Routing Integration**: Integrates directly with Hardy's standard peer registration (`sink.add_peer(&node_id)` upon connection, `sink.remove_peer(&node_id)` upon disconnect), ensuring all existing routing mechanisms in Hardy remain unaffected.
-- **Multi-CLA Reuse**: Designed to be shared with `hardy-hqfbp-cla` for scheduled file broadcast contacts.
+- **Routing Integration**: Integrates directly with Hardy's standard peer registration (`sink.add_peer(&node_id)` upon contact start, `sink.remove_peer(&node_id)` upon teardown), ensuring all existing routing mechanisms in Hardy remain unaffected.
+- **Multi-CLA Reuse**: Implemented for both `dtnpm-cla-mercury-arq` (`MercuryCla`) and `dtnpm-cla-hqfbp-kiss` (`HqfbpCla`), as well as scheduled TCPCLv4 peers (`TcpclContactEndpoint`). In `dtnpm`, scheduled `hqfbp` CLAs (at startup and hot-registration) wire `ContactCoordinator` around `HqfbpCla` in contact-gated mode so transports remain dormant outside active windows and honor ADR 26 pause/disable/abort and window-expiry hard-stop invariants.
 
 ### 3. Simplified Configuration & RADIANT Callsign Defaults
 Following the RADIANT project conventions:
@@ -55,11 +55,11 @@ clas:
       - callsign: "STATB" # Defaults node-id to dtn://statb/
         schedule:
           type: "recurring"
-          cron: "0 */15 * * * *"
+          cron: "*/15 * * * *"
           duration: "3m"
 ```
 
 ## Consequences
-- Clean separation between transport execution (`hardy-mercury-cla`) and timing/scheduling (`ContactCoordinator`).
+- Clean separation between transport execution (`dtnpm-cla-mercury-arq`, `dtnpm-cla-hqfbp-kiss`) and timing/scheduling (`ContactCoordinator`).
 - Minimal configuration burden for amateur radio operators through RADIANT callsign defaulting.
-- Future-proof design allowing both `hardy-mercury-cla` and `hardy-hqfbp-cla` to leverage the same schedule coordinator.
+- Unified scheduling semantics (5-field minute-granularity cron, one-shot windows, ADR 26 dormant startup, exponential backoff with jitter, and window-expiry hard stop) shared across Mercury ARQ, HQFBP, and TCPCLv4 CLAs.
