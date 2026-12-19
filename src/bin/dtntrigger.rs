@@ -171,6 +171,48 @@ fn write_temp_file(data: &[u8], verbose: bool) -> anyhow::Result<NamedTempFile> 
     Ok(data_file)
 }
 
+/// Validates that a trigger command is non-empty and free of embedded NUL bytes.
+fn validate_command(command: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !command.contains('\0'),
+        "Trigger command must not contain NUL bytes"
+    );
+    anyhow::ensure!(
+        !command.trim().is_empty(),
+        "Trigger command must not be empty"
+    );
+    Ok(())
+}
+
+/// Splits a trigger command string into executable and static arguments by
+/// whitespace, rejecting empty commands or embedded NUL bytes while preserving
+/// path separators verbatim (no shell / `cmd /C` interpretation).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn split_command_line(command: &str) -> anyhow::Result<(String, Vec<String>)> {
+    validate_command(command)?;
+    let mut parts = command.split_whitespace();
+    let exe = parts
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("Trigger command must not be empty"))?
+        .to_string();
+    let args = parts.map(ToString::to_string).collect();
+    Ok((exe, args))
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn build_direct_command(
+    command: &str,
+    source: &str,
+    payload_path: &std::path::Path,
+) -> anyhow::Result<tokio::process::Command> {
+    let (exe, args) = split_command_line(command)?;
+    let mut cmd = tokio::process::Command::new(&exe);
+    cmd.args(&args);
+    cmd.arg(source);
+    cmd.arg(payload_path);
+    Ok(cmd)
+}
+
 async fn execute_cmd(
     command: &str,
     data_file: NamedTempFile,
@@ -178,18 +220,43 @@ async fn execute_cmd(
     env: &TriggerEnv,
     verbose: bool,
 ) -> anyhow::Result<()> {
-    let fname_param = format!("{}", data_file.path().display());
+    let payload_path = data_file.path();
 
-    let mut cmd = tokio::process::Command::new("/bin/sh");
-    cmd.arg("-c");
-    let full_script = format!("{} \"$1\" \"$2\"", command);
-    cmd.arg(full_script);
-    cmd.arg("--"); // placeholder for $0
-    cmd.arg(source);
-    cmd.arg(&fname_param);
+    #[cfg(not(windows))]
+    let mut cmd = {
+        validate_command(command)?;
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        cmd.arg("-c");
+        let full_script = format!("{} \"$1\" \"$2\"", command);
+        cmd.arg(full_script);
+        cmd.arg("--"); // placeholder for $0
+        cmd.arg(source);
+        cmd.arg(payload_path);
+        if verbose {
+            eprintln!(
+                "[*] Executing: /bin/sh -c {:?} -- {} {}",
+                command,
+                source,
+                payload_path.display()
+            );
+        }
+        cmd
+    };
+
+    #[cfg(windows)]
+    let mut cmd = {
+        let cmd = build_direct_command(command, source, payload_path)?;
+        if verbose {
+            let std_cmd = cmd.as_std();
+            let args: Vec<_> = std_cmd.get_args().collect();
+            eprintln!("[*] Executing: {:?} {:?}", std_cmd.get_program(), args);
+        }
+        cmd
+    };
+
     cmd.env("DTN_SOURCE", source);
     cmd.env("DTN_DESTINATION", &env.destination);
-    cmd.env("DTN_PAYLOAD_FILE", &fname_param);
+    cmd.env("DTN_PAYLOAD_FILE", payload_path);
     cmd.env("DTN_RETURN_PATH", env.return_path.as_deref().unwrap_or(""));
     cmd.env("DTN_TREB_TRACE", env.treb_trace.as_deref().unwrap_or(""));
     cmd.env("DTN_APRS_PATH", env.aprs_path.as_deref().unwrap_or(""));
@@ -205,13 +272,6 @@ async fn execute_cmd(
         cmd.env("DTN_HDY_TOKEN_FILE", tok_file);
     }
     cmd.kill_on_drop(true);
-
-    if verbose {
-        eprintln!(
-            "[*] Executing: /bin/sh -c {:?} -- {} {}",
-            command, source, fname_param
-        );
-    }
 
     let output = tokio::time::timeout(std::time::Duration::from_secs(60), cmd.output())
         .await
@@ -365,6 +425,10 @@ impl BpaService for TriggerApp {
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
 
+    if !args.print {
+        validate_command(&args.command)?;
+    }
+
     let port = resolve_grpc_port(args.port);
 
     let localhost = if args.ipv6 { "[::1]" } else { "127.0.0.1" };
@@ -455,6 +519,95 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn test_split_command_line_rejects_empty_and_whitespace() {
+        assert!(split_command_line("").is_err());
+        assert!(split_command_line("   ").is_err());
+        assert!(split_command_line("\t\r\n  ").is_err());
+        assert!(split_command_line("echo\0bad").is_err());
+    }
+
+    #[test]
+    fn test_split_command_line_single_executable() -> anyhow::Result<()> {
+        let (exe, args) = split_command_line("echo")?;
+        assert_eq!(exe, "echo");
+        assert!(args.is_empty());
+
+        let (win_exe, win_args) = split_command_line(r"C:\Tools\handler.exe")?;
+        assert_eq!(win_exe, r"C:\Tools\handler.exe");
+        assert!(win_args.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn test_split_command_line_executable_and_args() -> anyhow::Result<()> {
+        let (exe, args) = split_command_line("python.exe handler.py --verbose --mode fast")?;
+        assert_eq!(exe, "python.exe");
+        assert_eq!(args, vec!["handler.py", "--verbose", "--mode", "fast"]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_split_command_line_extra_whitespace() -> anyhow::Result<()> {
+        let (exe, args) = split_command_line("  \t /usr/bin/env   python3 \n  script.py  \t ")?;
+        assert_eq!(exe, "/usr/bin/env");
+        assert_eq!(args, vec!["python3", "script.py"]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_split_command_line_preserves_windows_paths_and_metacharacters() -> anyhow::Result<()> {
+        let (exe, args) = split_command_line(
+            r"C:\ProgramFiles\dtnpm\hook.exe --out D:\spool\out.log --tag a&b|c",
+        )?;
+        assert_eq!(exe, r"C:\ProgramFiles\dtnpm\hook.exe");
+        assert_eq!(args, vec!["--out", r"D:\spool\out.log", "--tag", "a&b|c"]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_build_direct_command_appends_source_and_payload_file() -> anyhow::Result<()> {
+        let source = "dtn://evil/node&calc.exe";
+        let payload_path =
+            std::path::Path::new(r"C:\Users\Alice Smith\AppData\Local\Temp\bundle.bin");
+        let cmd = build_direct_command(
+            r"C:\Tools\python.exe C:\Scripts\hook.py --strict",
+            source,
+            payload_path,
+        )?;
+
+        assert_eq!(
+            cmd.as_std().get_program(),
+            std::ffi::OsStr::new(r"C:\Tools\python.exe")
+        );
+        let argv: Vec<&std::ffi::OsStr> = cmd.as_std().get_args().collect();
+        assert_eq!(
+            argv,
+            vec![
+                std::ffi::OsStr::new(r"C:\Scripts\hook.py"),
+                std::ffi::OsStr::new("--strict"),
+                std::ffi::OsStr::new(source),
+                payload_path.as_os_str(),
+            ]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_execute_cmd_rejects_empty_and_nul_command() -> anyhow::Result<()> {
+        for invalid in ["", "   \t\n ", "echo\0bad"] {
+            let temp = write_temp_file(b"payload", false)?;
+            let res =
+                execute_cmd(invalid, temp, "dtn://source", &TriggerEnv::default(), false).await;
+            assert!(
+                res.is_err(),
+                "expected error for invalid command {invalid:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
     #[tokio::test]
     async fn test_execute_cmd_success() -> anyhow::Result<()> {
         let temp = write_temp_file(b"test data", false)?;
@@ -464,6 +617,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(not(windows))]
     #[tokio::test]
     async fn test_execute_cmd_with_quotes() -> anyhow::Result<()> {
         let temp = write_temp_file(b"test data", false)?;
@@ -540,6 +694,7 @@ mod tests {
         assert_eq!(env.grpc_port, "35054");
     }
 
+    #[cfg(not(windows))]
     #[tokio::test]
     async fn test_execute_cmd_exports_return_path_and_port_env() -> anyhow::Result<()> {
         let temp = write_temp_file(b"hello", false)?;

@@ -648,14 +648,16 @@ async fn main() -> anyhow::Result<()> {
             println!(
                 "Information not available: dynamic endpoint registrations are kept in memory by the Hardy BPA server."
             );
-            println!("Please refer to TICKETS-FOR-HARDY.md for details.");
+            println!(
+                "Upstream Hardy BPA does not yet expose a gRPC query RPC for registered EIDs."
+            );
         }
         Commands::Peers => {
             println!("Listing of known peers:");
             println!(
                 "Information not available: active peer discovery tables are kept in memory by the Hardy BPA server."
             );
-            println!("Please refer to TICKETS-FOR-HARDY.md for details.");
+            println!("Upstream Hardy BPA does not yet expose a gRPC query RPC for active peers.");
         }
         Commands::Store { limit } => {
             let bundles_info = load_bundles_info(&config, None, *limit).await;
