@@ -244,7 +244,7 @@ jobs:
             sudo apt-get update -qq
             sudo apt-get install -y --no-install-recommends cmake clang
           fi
-          zig version
+          python3 -m ziglang version
           cmake --version
           clang --version
 
