@@ -4,7 +4,7 @@
 
 | Version | Supported | Notes |
 | --- | --- | --- |
-| `0.3.x` (`main`, `0.3.0-rc.3`) | Yes | Active security updates & Cyber Resilience Act (CRA) alignment |
+| `0.3.x` (`main`, `0.3.0`) | Yes | Active security updates & Cyber Resilience Act (CRA) alignment |
 | `< 0.3.0` | No | Pre-0.3 development snapshots |
 
 ## Reporting a Vulnerability

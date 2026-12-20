@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-20
+
+### Added
+- **CLA Lifecycle Invariants & Per-Peer Connectivity (ADR-0026)**: Unified dormant startup, pause/disable teardown, lossless config persistence, live alias/peer edits under session lock, bounded TCPCLv4 backoff, per-peer connectivity state tracking (`ClaManager`), and live cockpit peer status display.
+- **Process-Policy Trust Boundary & Modem/CAT Probing**: Added external modem and `rigctld` process-policy trust boundary, availability probing, and WebUI supervision.
+- **TOML Configuration Tooling & Default UDS gRPC (ADR-0006)**: Added `dtnpm convert-config` (YAML/JSON to TOML), defaulted `generate-config` to TOML, exposed `/api/v1/config?format=toml`, and enabled default Unix domain socket auto-binding and client auto-discovery.
+- **HQFBP Contact Execution & LTP Interoperability**: Wired `ContactCoordinator` / `ContactExecutionEndpoint` for HQFBP (ADR-0008), added persistent per-engine LTP session counters across restarts, derived default LTP Engine ID from BPv7 EID in WebUI, and added ION-DTN interoperability documentation.
+- **Legacy SQLite Storage Migration**: Automatic migration of legacy Hardy SQLite metadata databases on launch.
+- **WebUI Modernization**: Upgraded frontend stack to Vite 8, Preact 11, Tailwind CSS 4, and TypeScript 7; replaced UI emojis with zero-dependency Lucide icons; unified shared `@dtnpm/*` Vite aliases with deterministic cross-repo parity and ADR invariant gates; refreshed documentation screenshots.
+
+### Changed
+- **Static Release Packaging (ADR-0017)**: Unified static `musl` / `+crt-static` release archives with `bin/` layout and bundled `dtnatlas`.
+- **Mercury ARQ & Cron Defaults**: Aligned Mercury ARQ defaults (`180s` connect, `60s` grace, `120s` idle), standardized `mn` duration notation and 5-field cron expressions, and removed the legacy background expiration reaper per ADR-0016.
+
+### Fixed / Hardened
+- **Security & Fail-Closed Defaults**: Hashed IAM session tokens before SQLite storage, enabled `PRAGMA foreign_keys`, guarded non-loopback WebUI against `AuthMode::None`, defaulted gRPC to loopback with auth enabled, enforced atomic `0600` wizard config writes, rejected disallowed URI schemes in `dtnpm-app-basket` SSRF checks, treated CBOR bundle parse errors as `Invalid` instead of `Unsigned`, emitted `VerifyPolicy::Warn` logs consistently across services/CLIs, and upgraded `serde_json` (`1.0.157`), `rusqlite` (`0.43`), and `vite` (`CVE-2026-140097`).
+- **CLA, Routing & Module Fixes**: Fixed Mercury paused-inbound abort control socket, CSCL keepalive reset, directional MRU clamping, LTP `HalfDuplexPacer` session matching and dynamic route withdrawal, HQFBP duplicate chunk accounting, `Origin::Recovered` Rego ingress handling, PWA service worker caching/notifications, SSE-aware Chat polling, and SenML post-commit metric caching.
+
 ## [0.3.0-rc.3] - 2026-12-06
 
 ### Added

@@ -2,7 +2,7 @@
 
 ## 1. Executive Summary & Vision
 
-The objective of this roadmap is to elevate **DTN Postmaster (`dtnpm`)** (formerly `dtn-hdy-ham`, currently at **`v0.3.0-rc.3`**) to offer full user-facing feature parity with the companion native mobile application **`dtn-android-messenger`**, while extending it with amateur-radio routing, enterprise security, and live CLA operations.
+The objective of this roadmap is to elevate **DTN Postmaster (`dtnpm`)** (formerly `dtn-hdy-ham`, currently at **`v0.3.0`**) to offer full user-facing feature parity with the companion native mobile application **`dtn-android-messenger`**, while extending it with amateur-radio routing, enterprise security, and live CLA operations.
 
 `dtn-android-messenger` provides amateur radio operators with an intuitive mobile terminal for Delay/Disruption-Tolerant Networking (DTN BPv7 - RFC 9171), featuring:
 * A conversation-based **Chat service** (`dtn://<callsign>/chat`).
