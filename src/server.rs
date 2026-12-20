@@ -579,7 +579,7 @@ impl HamServer {
                     match cla_type_norm.as_str() {
                         #[cfg(feature = "cla-ltp")]
                         "ltp" => {
-                            let ltp_cfg = cla_config
+                            let mut ltp_cfg = cla_config
                                 .cla_type
                                 .parse_as::<dtnpm_cla_ltp_kiss::Config>("ltp")
                                 .context("Failed to parse LTP CLA configuration")?
@@ -589,6 +589,10 @@ impl HamServer {
                                         cla_config.name
                                     )
                                 })?;
+                            crate::cla_runtime::apply_default_ltp_state_dir(
+                                &mut ltp_cfg,
+                                &config.storage.effective_data_dir(),
+                            );
                             info!(
                                 "Initializing LTP CLA '{}' (Engine ID {})",
                                 cla_config.name, ltp_cfg.engine_id
@@ -752,6 +756,7 @@ impl HamServer {
         let cla_factory = Arc::new(crate::cla_runtime::HamClaEngineFactory::new(
             cla_manager.clone(),
             tasks.cancel_token().clone(),
+            config.storage.effective_data_dir(),
             #[cfg(feature = "cla-file")]
             file_cla_registry,
             #[cfg(feature = "mod-rego-routing")]

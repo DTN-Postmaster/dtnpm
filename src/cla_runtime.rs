@@ -2144,11 +2144,22 @@ pub(crate) fn build_hqfbp_targets(
     }])
 }
 
+/// Default subdirectory under the station `data_dir` for persistent LTP session state.
+#[cfg(feature = "cla-ltp")]
+pub(crate) fn apply_default_ltp_state_dir(
+    ltp_cfg: &mut dtnpm_cla_ltp_kiss::Config,
+    data_dir: &std::path::Path,
+) {
+    if ltp_cfg.session_state_dir.is_none() {
+        ltp_cfg.session_state_dir = Some(data_dir.join("ltp-state"));
+    }
+}
 /// Dynamic CLA engine factory used by `ClaManager` for hot-creating/updating CLAs via WebUI/API.
 pub struct HamClaEngineFactory {
     bpa: Arc<OnceCell<Arc<Bpa>>>,
     cla_manager: ClaManager,
     global_cancel: CancellationToken,
+    data_dir: std::path::PathBuf,
     #[cfg(feature = "cla-file")]
     file_cla_registry: Arc<tokio::sync::Mutex<crate::file_cla::FileClaPathRegistry>>,
     #[cfg(feature = "mod-rego-routing")]
@@ -2160,6 +2171,7 @@ impl HamClaEngineFactory {
     pub(crate) fn new(
         cla_manager: ClaManager,
         global_cancel: CancellationToken,
+        data_dir: std::path::PathBuf,
         #[cfg(feature = "cla-file")] file_cla_registry: Arc<
             tokio::sync::Mutex<crate::file_cla::FileClaPathRegistry>,
         >,
@@ -2171,6 +2183,7 @@ impl HamClaEngineFactory {
             bpa: Arc::new(OnceCell::new()),
             cla_manager,
             global_cancel,
+            data_dir,
             #[cfg(feature = "cla-file")]
             file_cla_registry,
             #[cfg(feature = "mod-rego-routing")]
@@ -2359,11 +2372,12 @@ impl ClaEngineFactory for HamClaEngineFactory {
                 match norm.as_str() {
                     #[cfg(feature = "cla-ltp")]
                     "ltp" => {
-                        let ltp_cfg = cfg
+                        let mut ltp_cfg = cfg
                             .cla_type
                             .parse_as::<dtnpm_cla_ltp_kiss::Config>("ltp")
                             .context("Failed to parse LTP CLA configuration")?
                             .ok_or_else(|| anyhow::anyhow!("CLA '{}' type mismatch", cfg.name))?;
+                        apply_default_ltp_state_dir(&mut ltp_cfg, &self.data_dir);
                         let cla = Arc::new(dtnpm_cla_ltp_kiss::LtpCla::new(ltp_cfg));
                         if !cfg.enabled {
                             cla.set_initial_paused(true);
