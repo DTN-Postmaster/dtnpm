@@ -248,6 +248,70 @@ async fn test_ham_web_api_routes() {
     assert_eq!(v["node_id"], "dtn://stata/");
     assert_eq!(v["status"], "ok");
 
+    // 1b. Test GET /api/v1/config?format=toml
+    let toml_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/config?format=toml")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(toml_response.status(), StatusCode::OK);
+    let content_type = toml_response
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or("");
+    assert!(content_type.starts_with("application/toml"));
+    let toml_bytes = axum::body::to_bytes(toml_response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let toml_str = std::str::from_utf8(&toml_bytes).unwrap();
+    assert!(toml_str.contains("status = \"ok\""));
+    assert!(toml_str.contains("callsign = \"STATA\""));
+    assert!(toml_str.contains("node_id = \"dtn://stata/\""));
+
+    // 1c. Test GET /api/v1/config?format=json and ?format=TOML (case-insensitive)
+    let explicit_json = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/config?format=json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(explicit_json.status(), StatusCode::OK);
+
+    let upper_toml = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/config?format=TOML")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(upper_toml.status(), StatusCode::OK);
+
+    // 1d. Test GET /api/v1/config?format=invalid -> 400 Bad Request
+    let bad_format_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/config?format=invalid")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_format_response.status(), StatusCode::BAD_REQUEST);
+
     // 2. Test POST /api/v1/bundles with valid payload
     let send_req = app
         .clone()

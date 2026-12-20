@@ -56,10 +56,31 @@ struct Cli {
     command: Option<Commands>,
 }
 
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum ConfigOutputFormat {
+    Toml,
+    Yaml,
+}
+
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Print an annotated example configuration file
-    GenerateConfig,
+    GenerateConfig {
+        /// Output format (toml or yaml)
+        #[arg(long, value_enum, default_value_t = ConfigOutputFormat::Toml)]
+        format: ConfigOutputFormat,
+    },
+    /// Convert a YAML configuration file to TOML format
+    ConvertConfig {
+        /// Path to the input YAML configuration file (falls back to global --config if omitted)
+        input: Option<PathBuf>,
+        /// Optional output TOML file path (prints to stdout if omitted)
+        #[arg(short, long, value_name = "FILE")]
+        output: Option<PathBuf>,
+        /// Overwrite the output file if it already exists
+        #[arg(short, long)]
+        force: bool,
+    },
     /// Validate configuration file without creating spool directories or starting the BPA
     CheckConfig,
     /// Run the interactive configuration wizard
@@ -150,90 +171,8 @@ enum TokenCommands {
     },
 }
 
-const EXAMPLE_CONFIG: &str = r#"# dtnpm: DTN Postmaster Station Configuration
-# EID format can be DTN scheme (e.g. dtn://CALLSIGN/) or IPN scheme (e.g. ipn:NODE.0)
-node-id: "dtn://n0call/"
-
-# Storage settings (bundle storage directory & embedded SQLite database)
-storage:
-  data-dir: "~/.local/share/dtnpm"
-  in-memory: false
-
-# Local gRPC endpoint for CLI tools (dtnsend, dtnprint, dtnping, etc.)
-# Note: grpc.auth.enabled defaults to true (fail-closed TCP). On Unix, when
-# storage.in-memory: false and port is 50051, dtnpm automatically binds a local
-# Unix Domain Socket ($XDG_RUNTIME_DIR/dtnpm/dtnpm.sock, else /run/dtnpm/dtnpm.sock
-# or <data-dir>/dtnpm.sock) auto-discovered by local CLIs on 127.0.0.1:50051 (ADR 0006).
-# Set grpc.auth.enabled: false explicitly on loopback for unauthenticated local development.
-grpc:
-  enabled: true
-  address: "127.0.0.1:50051"
-  # auth:
-  #   enabled: true
-  #   # Default Unix Domain Socket (ADR 0006): $XDG_RUNTIME_DIR/dtnpm/dtnpm.sock (mode 0600,
-  #   # auto-discovered by local CLIs targeting 127.0.0.1:50051). Set socket-path: "" to
-  #   # explicitly opt out of automatic UDS binding, or provide a custom path.
-  #   # socket-path: ""
-
-# Convergence Layer Adapters
-clas:
-  # 1. TCPCLv4 over Hamnet / 44Net / Internet (RFC 9174)
-  - name: tcpcl-44net-gateway
-    type: tcpclv4
-    address: "[::]:4556" # Local listening port
-    require-tls: false   # Disabled for amateur radio compliance (no encryption)
-    aliases: ["44NET"]   # Automatic 'TCPCL' tag is also added by default
-    peers:
-      - "44.27.131.233:4556"
-
-  # 2. HQFBP over KISS (TNC via TCP or Serial)
-  - name: kiss-tnc-vhf
-    type: hqfbp
-    callsign: "N0CALL-1"
-    aliases: ["VHF", "2M"]
-    transport:
-      type: tcp # For Direwolf / soundmodem KISS server
-      address: "127.0.0.1:8001"
-      port: 0
-
-  # 3. Licklider Transmission Protocol (LTP RFC 5326 over UDP or KISS)
-  - name: ltp-udp-cislunar
-    type: ltp
-    engine-id: 1001
-    aliases: ["QO100"]
-    transport:
-      type: udp
-      bind-addr: "0.0.0.0:1113"
-
-  # 4. File-based CLA (Sneakernet / USB drive / external software bridge; auto tag 'FILE')
-  #    Dirs must be 0700 (unless allow-permissive-spool: true); under systemd, use /var/lib/dtnpm/spool/...
-  # - name: file-usb
-  #   type: file-cla
-  #   aliases: ["USB"]
-  #   max-bundle-size: "64MB"
-  #   outbox: "~/dtn-spool/usb/outbox"
-  #   peers:
-  #     "dtn://f4usb/": "~/dtn-spool/usb/inbox"
-
-# Unified OPA/Rego Routing & Built-in ANSRVR Group Service (ADR-0001)
-rego-routing:
-  record-treb: false
-  ansrvr:
-    enabled: true
-    service-name: "ansrvr"
-    default-ttl-secs: 86400
-    cq-rate-limit-secs: 15
-
-# Static routing rules (FALLBACK layer for plain bundles after RegoRib::decide)
-# Direct peers, APRS strict/CLA/group aliases, and Spray-and-Wait are handled
-# automatically by the embedded routing.rego policy without static wildcards.
-routes: []
-
-# RFC 9171 ingress validation policy toggles
-rfc9171-validity:
-  primary-block-integrity: false # Set false for interoperability with dtn-android-messenger / dtn7-rs
-  bundle-age-required: false
-"#;
+const EXAMPLE_CONFIG_TOML: &str = include_str!("../config.example.toml");
+const EXAMPLE_CONFIG_YAML: &str = include_str!("../config.example.yaml");
 
 #[cfg(feature = "web-core")]
 fn apply_remote_webui_auth_default(config: &mut HamConfig) {
@@ -345,6 +284,28 @@ async fn run_remote_webui(
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
+    if let Some(Commands::GenerateConfig { format }) = cli.command {
+        match format {
+            ConfigOutputFormat::Toml => print!("{EXAMPLE_CONFIG_TOML}"),
+            ConfigOutputFormat::Yaml => print!("{EXAMPLE_CONFIG_YAML}"),
+        }
+        return Ok(());
+    }
+
+    if let Some(Commands::ConvertConfig {
+        input,
+        output,
+        force,
+    }) = cli.command
+    {
+        return handle_convert_config_command(
+            input.as_deref(),
+            cli.config.as_deref(),
+            output.as_deref(),
+            force,
+        );
+    }
+
     let env_filter = if std::env::var("RUST_LOG").is_ok() {
         EnvFilter::from_default_env()
     } else if cli.quiet {
@@ -372,11 +333,6 @@ async fn main() -> anyhow::Result<()> {
         .with(tracing_subscriber::fmt::layer())
         .with(log_layer)
         .init();
-
-    if let Some(Commands::GenerateConfig) = cli.command {
-        print!("{EXAMPLE_CONFIG}");
-        return Ok(());
-    }
 
     if let Some(Commands::CheckConfig) = cli.command {
         return handle_check_config_command(cli.config.as_deref(), cli.node_id.as_deref());
@@ -586,6 +542,73 @@ fn handle_token_command(config_path: Option<&Path>, action: TokenCommands) -> an
     Ok(())
 }
 
+fn handle_convert_config_command(
+    input: Option<&Path>,
+    global_config: Option<&Path>,
+    output: Option<&Path>,
+    force: bool,
+) -> anyhow::Result<()> {
+    let input_path = input.or(global_config).ok_or_else(|| {
+        anyhow::anyhow!("No input YAML file specified (pass <INPUT> or --config <FILE>)")
+    })?;
+
+    let toml_out = HamConfig::convert_yaml_file_to_toml(input_path)?;
+
+    if let Some(out_path) = output {
+        if out_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml"))
+        {
+            anyhow::bail!(
+                "Output path '{}' has a YAML extension; specify a .toml output path",
+                out_path.display()
+            );
+        }
+
+        if let (Ok(in_canon), Ok(out_canon)) = (
+            std::fs::canonicalize(input_path),
+            std::fs::canonicalize(out_path),
+        ) && in_canon == out_canon
+        {
+            anyhow::bail!(
+                "Output path '{}' must not be the same file as the input YAML",
+                out_path.display()
+            );
+        }
+
+        match std::fs::symlink_metadata(out_path) {
+            Ok(meta) => {
+                if meta.is_dir() {
+                    anyhow::bail!("Output path is a directory: {}", out_path.display());
+                }
+                if !force {
+                    anyhow::bail!(
+                        "Output file already exists: {} (pass --force to overwrite)",
+                        out_path.display()
+                    );
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+
+        if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        HamConfig::atomic_write_file_0600(out_path, &toml_out)?;
+        println!(
+            "Converted {} -> {}",
+            input_path.display(),
+            out_path.display()
+        );
+    } else {
+        print!("{toml_out}");
+    }
+
+    Ok(())
+}
+
 fn handle_check_config_command(
     config_path: Option<&Path>,
     node_id_override: Option<&str>,
@@ -642,6 +665,105 @@ fn handle_check_config_command(
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod cli_config_tests {
+    use super::*;
+
+    #[test]
+    fn test_example_configs_parse_as_ham_config() {
+        let toml_cfg: HamConfig = config::Config::builder()
+            .add_source(config::File::from_str(
+                EXAMPLE_CONFIG_TOML,
+                config::FileFormat::Toml,
+            ))
+            .build()
+            .unwrap()
+            .try_deserialize()
+            .unwrap();
+        assert_eq!(toml_cfg.node_id, "dtn://n0call/");
+
+        let yaml_cfg: HamConfig = config::Config::builder()
+            .add_source(config::File::from_str(
+                EXAMPLE_CONFIG_YAML,
+                config::FileFormat::Yaml,
+            ))
+            .build()
+            .unwrap()
+            .try_deserialize()
+            .unwrap();
+        assert_eq!(yaml_cfg.node_id, "dtn://n0call/");
+    }
+
+    #[test]
+    fn test_convert_config_command_writes_toml_and_respects_force() {
+        let dir = tempfile::tempdir().unwrap();
+        let in_yaml = dir.path().join("station.yaml");
+        std::fs::write(&in_yaml, EXAMPLE_CONFIG_YAML).unwrap();
+
+        let out_toml = dir.path().join("station.toml");
+        handle_convert_config_command(Some(&in_yaml), None, Some(&out_toml), false).unwrap();
+        assert!(out_toml.exists());
+
+        // Refuses overwrite without --force
+        let err = handle_convert_config_command(Some(&in_yaml), None, Some(&out_toml), false)
+            .unwrap_err();
+        assert!(err.to_string().contains("already exists"));
+
+        // Overwrites with --force
+        handle_convert_config_command(Some(&in_yaml), None, Some(&out_toml), true).unwrap();
+
+        // Output parses back cleanly as HamConfig
+        let loaded = HamConfig::load(Some(&out_toml)).unwrap();
+        assert_eq!(loaded.node_id, "dtn://n0call/");
+    }
+
+    #[test]
+    fn test_convert_config_command_edge_cases() {
+        let dir = tempfile::tempdir().unwrap();
+        let in_yaml = dir.path().join("station.yaml");
+        std::fs::write(&in_yaml, "callsign: \"F4TEST\"\n").unwrap();
+
+        // Missing input (neither positional nor --config)
+        let err_missing = handle_convert_config_command(None, None, None, false).unwrap_err();
+        assert!(err_missing.to_string().contains("No input YAML file"));
+
+        // Output is an existing directory (even with --force)
+        let out_dir = dir.path().join("existing_dir");
+        std::fs::create_dir(&out_dir).unwrap();
+        let err_dir =
+            handle_convert_config_command(Some(&in_yaml), None, Some(&out_dir), true).unwrap_err();
+        assert!(err_dir.to_string().contains("directory"));
+
+        // Output with .yaml extension rejected
+        let out_yaml = dir.path().join("other.yaml");
+        let err_yaml =
+            handle_convert_config_command(Some(&in_yaml), None, Some(&out_yaml), true).unwrap_err();
+        assert!(err_yaml.to_string().contains("YAML extension"));
+
+        // Same-file overwrite rejected even without .yaml extension (e.g. station.conf)
+        let in_conf = dir.path().join("station.conf");
+        std::fs::write(&in_conf, "callsign: \"F4TEST\"\n").unwrap();
+        let err_same =
+            handle_convert_config_command(Some(&in_conf), None, Some(&in_conf), true).unwrap_err();
+        assert!(err_same.to_string().contains("same file"));
+
+        // Broken symlink refused without --force, replaced with --force
+        #[cfg(unix)]
+        {
+            let broken_link = dir.path().join("broken.toml");
+            std::os::unix::fs::symlink(dir.path().join("nonexistent.toml"), &broken_link).unwrap();
+            let err_link =
+                handle_convert_config_command(Some(&in_yaml), None, Some(&broken_link), false)
+                    .unwrap_err();
+            assert!(err_link.to_string().contains("already exists"));
+
+            handle_convert_config_command(Some(&in_yaml), None, Some(&broken_link), true).unwrap();
+            let loaded = HamConfig::load(Some(&broken_link)).unwrap();
+            assert_eq!(loaded.callsign.as_deref(), Some("F4TEST"));
+        }
+    }
 }
 
 #[cfg(all(test, feature = "web-core"))]
