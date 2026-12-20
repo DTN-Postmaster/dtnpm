@@ -604,7 +604,11 @@ impl HamServer {
                             let init = cla.cla_init();
                             let runtime_handle: Arc<
                                 dyn dtnpm_core::cla_supervisor::ClaRuntimeHandle,
-                            > = Arc::new(crate::cla_runtime::LtpRuntimeHandle(cla.clone()));
+                            > = Arc::new(crate::cla_runtime::LtpRuntimeHandle::new(
+                                cla.clone(),
+                                cla_manager.clone(),
+                                cla_config.name.clone(),
+                            ));
                             let cla_dyn: Arc<dyn Cla> = cla;
                             (cla_dyn, init, "ltp", runtime_handle)
                         }
@@ -658,7 +662,11 @@ impl HamServer {
                             }
                             let runtime_handle: Arc<
                                 dyn dtnpm_core::cla_supervisor::ClaRuntimeHandle,
-                            > = Arc::new(crate::cla_runtime::HqfbpRuntimeHandle(cla.clone()));
+                            > = Arc::new(crate::cla_runtime::HqfbpRuntimeHandle::new(
+                                cla.clone(),
+                                cla_manager.clone(),
+                                cla_config.name.clone(),
+                            ));
                             let cla_dyn: Arc<dyn Cla> = cla;
                             (cla_dyn, init, "hqfbp", runtime_handle)
                         }
@@ -678,11 +686,12 @@ impl HamServer {
                             ));
                             let runtime_handle: Arc<
                                 dyn dtnpm_core::cla_supervisor::ClaRuntimeHandle,
-                            > = Arc::new(crate::cla_runtime::FileClaRuntimeHandle {
-                                cla_name: cla_config.name.clone(),
-                                cla: managed.clone(),
-                                registry: file_cla_registry.clone(),
-                            });
+                            > = Arc::new(crate::cla_runtime::FileClaRuntimeHandle::new(
+                                cla_config.name.clone(),
+                                managed.clone(),
+                                cla_manager.clone(),
+                                file_cla_registry.clone(),
+                            ));
                             let cla_dyn: Arc<dyn Cla> = managed;
                             (cla_dyn, prepared.init, "file-cla", runtime_handle)
                         }

@@ -4,13 +4,13 @@
 use core::num::NonZeroU64;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::Context;
 use dtnpm_core::backoff::{BackoffConfig, ExponentialBackoff};
 use dtnpm_core::cat_rigctld::{CatTelemetrySnapshot, RigctldClient};
-use dtnpm_core::cla_manager::{ClaManager, ManagedClaEntry};
+use dtnpm_core::cla_manager::{ClaManager, ManagedClaEntry, PeerConnectionStatus};
 use dtnpm_core::cla_observer::{ClaLifecycleGate, ObservedCla, PeerObserver};
 use dtnpm_core::cla_supervisor::{
     ClaBuiltRuntime, ClaEngineFactory, ClaOperationalState, ClaRuntimeHandle, ConfigTrustSource,
@@ -93,18 +93,46 @@ where
     let deadline = tokio::time::Instant::now() + duration;
     let mut backoff = ExponentialBackoff::new(BackoffConfig::default());
     let mut last_err = None;
+    let mut attempt: u32 = 1;
 
     while tokio::time::Instant::now() < deadline {
         if cancel.is_some_and(CancellationToken::is_cancelled)
             || mgr.is_cla_or_peer_silenced(cla_name, Some(peer_id)).await
         {
             backoff.reset();
+            mgr.update_peer_runtime_state(
+                cla_name,
+                peer_id,
+                PeerConnectionStatus::Disconnected,
+                Some(0),
+                Some(None),
+                Some(None),
+            )
+            .await;
             return RetryOutcome::Silenced;
         }
+        mgr.update_peer_runtime_state(
+            cla_name,
+            peer_id,
+            PeerConnectionStatus::Connecting,
+            Some(attempt),
+            Some(None),
+            None,
+        )
+        .await;
         let op_res = if let Some(tok) = cancel {
             tokio::select! {
                 _ = tok.cancelled() => {
                     backoff.reset();
+                    mgr.update_peer_runtime_state(
+                        cla_name,
+                        peer_id,
+                        PeerConnectionStatus::Disconnected,
+                        Some(0),
+                        Some(None),
+                        Some(None),
+                    )
+                    .await;
                     return RetryOutcome::Silenced;
                 }
                 res = op() => res,
@@ -115,11 +143,29 @@ where
         match op_res {
             Ok(val) => {
                 backoff.reset();
+                mgr.update_peer_runtime_state(
+                    cla_name,
+                    peer_id,
+                    PeerConnectionStatus::Connected,
+                    Some(0),
+                    Some(None),
+                    Some(None),
+                )
+                .await;
                 return RetryOutcome::Done(val);
             }
             Err(msg) => {
                 if cancel.is_some_and(CancellationToken::is_cancelled) {
                     backoff.reset();
+                    mgr.update_peer_runtime_state(
+                        cla_name,
+                        peer_id,
+                        PeerConnectionStatus::Disconnected,
+                        Some(0),
+                        Some(None),
+                        Some(None),
+                    )
+                    .await;
                     return RetryOutcome::Silenced;
                 }
                 mgr.push_console(
@@ -128,7 +174,7 @@ where
                     format!("{failure_prefix} {peer_id} failed: {msg}"),
                 )
                 .await;
-                last_err = Some(msg);
+                last_err = Some(msg.clone());
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                 if remaining.is_zero() {
                     break;
@@ -136,20 +182,49 @@ where
                 let Some(delay) = backoff.next_delay() else {
                     break;
                 };
+                let sleep_dur = delay.min(remaining);
+                mgr.update_peer_runtime_state(
+                    cla_name,
+                    peer_id,
+                    PeerConnectionStatus::Connecting,
+                    Some(attempt),
+                    Some(Some(sleep_dur.as_secs().max(1))),
+                    Some(Some(msg)),
+                )
+                .await;
+                attempt = attempt.saturating_add(1);
                 if let Some(tok) = cancel {
                     tokio::select! {
                         _ = tok.cancelled() => {
                             backoff.reset();
+                            mgr.update_peer_runtime_state(
+                                cla_name,
+                                peer_id,
+                                PeerConnectionStatus::Disconnected,
+                                Some(0),
+                                Some(None),
+                                Some(None),
+                            )
+                            .await;
                             return RetryOutcome::Silenced;
                         }
-                        _ = tokio::time::sleep(delay.min(remaining)) => {}
+                        _ = tokio::time::sleep(sleep_dur) => {}
                     }
                 } else {
-                    tokio::time::sleep(delay.min(remaining)).await;
+                    tokio::time::sleep(sleep_dur).await;
                 }
             }
         }
     }
+    mgr.update_peer_runtime_state(
+        cla_name,
+        peer_id,
+        PeerConnectionStatus::Disconnected,
+        None,
+        Some(None),
+        Some(last_err.clone()),
+    )
+    .await;
     RetryOutcome::TimedOut(last_err)
 }
 
@@ -756,11 +831,22 @@ impl ClaRuntimeHandle for TcpclRuntimeHandle {
             duration
         };
         let activation_cancel = self.cla.activation_cancel_token().await;
+        let window_peer = if targets.len() == 1 {
+            Some(targets[0].to_string())
+        } else {
+            None
+        };
+        let window_gen = self
+            .cla_manager
+            .set_opportunistic_window(&self.cla_name, window_peer, Some(window_dur), false)
+            .await;
+        let remaining_targets = Arc::new(AtomicUsize::new(targets.len()));
         for addr in targets {
             let managed = self.cla.clone();
             let mgr = self.cla_manager.clone();
             let cla_name = self.cla_name.clone();
             let cancel = activation_cancel.clone();
+            let remaining = remaining_targets.clone();
             tokio::spawn(async move {
                 let peer_str = addr.to_string();
                 if let RetryOutcome::Done(connected) = retry_until_deadline(
@@ -777,7 +863,7 @@ impl ClaRuntimeHandle for TcpclRuntimeHandle {
                             let cla = managed
                                 .active_cla()
                                 .ok_or_else(|| "TCPCLv4 CLA is not active".to_string())?;
-                            mgr.connect_tcp_peer(&cla, addr)
+                            mgr.connect_tcp_peer_with_status(&cla, addr, false)
                                 .await
                                 .map_err(|e| e.to_string())
                         }
@@ -791,6 +877,9 @@ impl ClaRuntimeHandle for TcpclRuntimeHandle {
                         format!("TCPCLv4 session to {addr} already active; skipping duplicate dial")
                     };
                     mgr.push_console(&cla_name, "TNC", msg).await;
+                }
+                if remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    mgr.clear_opportunistic_window(&cla_name, window_gen).await;
                 }
             });
         }
@@ -867,6 +956,7 @@ pub fn spawn_mercury_telemetry_bridge(
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         let mut last_in_flight: Option<dtnpm_core::cla_supervisor::InFlightTransferDto> = None;
+        let mut last_connected_peer: Option<String> = None;
         let mut heard_closed = false;
 
         loop {
@@ -944,6 +1034,61 @@ pub fn spawn_mercury_telemetry_bridge(
                     if next != last_in_flight {
                         last_in_flight = next.clone();
                         cla_manager.update_in_flight(&cla_name, next).await;
+                    }
+                    if s.connected_peer != last_connected_peer {
+                        if let Some(ref prev) = last_connected_peer
+                            && s.connected_peer.as_deref() != Some(prev.as_str())
+                        {
+                            cla_manager
+                                .update_peer_runtime_state(
+                                    &cla_name,
+                                    prev,
+                                    PeerConnectionStatus::Disconnected,
+                                    Some(0),
+                                    Some(None),
+                                    None,
+                                )
+                                .await;
+                        }
+                        if let Some(ref peer) = s.connected_peer {
+                            cla_manager
+                                .update_peer_runtime_state(
+                                    &cla_name,
+                                    peer,
+                                    PeerConnectionStatus::Connected,
+                                    Some(0),
+                                    Some(None),
+                                    Some(None),
+                                )
+                                .await;
+                            if !cla_manager
+                                .is_cla_or_peer_silenced(&cla_name, Some(peer))
+                                .await
+                            {
+                                cla_manager
+                                    .set_cla_state(
+                                        &cla_name,
+                                        ClaOperationalState::Connected,
+                                        Some(peer.clone()),
+                                        None,
+                                    )
+                                    .await;
+                            }
+                        } else if !cla_manager.is_cla_or_peer_silenced(&cla_name, None).await
+                            && let Some(detail) = cla_manager.get_cla_detail(&cla_name).await
+                            && detail.summary.state == ClaOperationalState::Connected
+                        {
+                            let next_state = match cla_manager.get_cla_config(&cla_name).await {
+                                Some(cfg) if cfg.is_scheduled_or_oneshot() => {
+                                    ClaOperationalState::IdleScheduled
+                                }
+                                _ => ClaOperationalState::IdleManual,
+                            };
+                            cla_manager
+                                .set_cla_state(&cla_name, next_state, None, None)
+                                .await;
+                        }
+                        last_connected_peer = s.connected_peer;
                     }
                 }
             }
@@ -1081,6 +1226,14 @@ impl ClaRuntimeHandle for MercuryRuntimeHandle {
             None,
         )
         .await;
+        let window_gen = mgr
+            .set_opportunistic_window(
+                &cla_name,
+                Some(target.clone()),
+                Some(duration),
+                until_drained,
+            )
+            .await;
 
         tokio::spawn(async move {
             let (connected, last_err) = match retry_until_deadline(
@@ -1179,17 +1332,31 @@ impl ClaRuntimeHandle for MercuryRuntimeHandle {
                     }
                 }
 
-                if cla.is_connected().await {
-                    let _ = cla.disconnect().await;
+                if !cancel.is_cancelled() {
+                    if cla.is_connected().await {
+                        let _ = cla.disconnect().await;
+                    }
+                    mgr.clear_opportunistic_window(&cla_name, window_gen).await;
+                    mgr.update_peer_runtime_state(
+                        &cla_name,
+                        &target,
+                        PeerConnectionStatus::Disconnected,
+                        Some(0),
+                        Some(None),
+                        Some(None),
+                    )
+                    .await;
+                    if !mgr.is_cla_or_peer_silenced(&cla_name, None).await {
+                        mgr.set_cla_state(&cla_name, ClaOperationalState::IdleManual, None, None)
+                            .await;
+                    }
                 }
-                if !cancel.is_cancelled() && !mgr.is_cla_or_peer_silenced(&cla_name, None).await {
-                    mgr.set_cla_state(&cla_name, ClaOperationalState::IdleManual, None, None)
+            } else if !cancel.is_cancelled() {
+                mgr.clear_opportunistic_window(&cla_name, window_gen).await;
+                if !mgr.is_cla_or_peer_silenced(&cla_name, None).await {
+                    mgr.set_cla_state(&cla_name, ClaOperationalState::IdleManual, None, last_err)
                         .await;
                 }
-            } else if !cancel.is_cancelled() && !mgr.is_cla_or_peer_silenced(&cla_name, None).await
-            {
-                mgr.set_cla_state(&cla_name, ClaOperationalState::IdleManual, None, last_err)
-                    .await;
             }
         });
         Ok(())
@@ -1255,46 +1422,258 @@ impl ClaRuntimeHandle for MercuryRuntimeHandle {
     }
 }
 
+/// Shared helper for transport-backed CLAs (`LtpCla`, `HqfbpCla`, `ManagedFileCla`) to drive
+/// `ClaManager` operational state, opportunistic window countdown, and peer status.
+#[cfg(any(feature = "cla-ltp", feature = "cla-hqfbp", feature = "cla-file"))]
+#[allow(clippy::too_many_arguments)]
+async fn open_transport_cla_window<F, Fut>(
+    cla_manager: &ClaManager,
+    cla_name: &str,
+    tag: &'static str,
+    window_cancel: &std::sync::Mutex<Option<CancellationToken>>,
+    peer: Option<String>,
+    duration: Duration,
+    until_drained: bool,
+    initial_connected: bool,
+    initial_error: Option<String>,
+    default_err_msg: &'static str,
+    poll_transport: F,
+) -> Result<(), String>
+where
+    F: Fn() -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = (bool, Option<String>)> + Send,
+{
+    if !initial_connected {
+        let err = initial_error.unwrap_or_else(|| default_err_msg.to_string());
+        if let Some(p) = peer.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+            cla_manager
+                .update_peer_runtime_state(
+                    cla_name,
+                    p,
+                    PeerConnectionStatus::Disconnected,
+                    Some(1),
+                    Some(None),
+                    Some(Some(err.clone())),
+                )
+                .await;
+        }
+        return Err(err);
+    }
+
+    let target: Option<String> = match peer.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+        Some(p) => Some(p.to_string()),
+        None => cla_manager
+            .list_cla_peers(cla_name)
+            .await
+            .ok()
+            .and_then(|peers| peers.into_iter().find(|p| p.enabled).map(|p| p.id)),
+    };
+
+    let cancel = CancellationToken::new();
+    if let Ok(mut guard) = window_cancel.lock()
+        && let Some(prev) = guard.replace(cancel.clone())
+    {
+        prev.cancel();
+    }
+
+    cla_manager
+        .set_cla_state(
+            cla_name,
+            ClaOperationalState::Connected,
+            target.clone(),
+            None,
+        )
+        .await;
+    let window_gen = cla_manager
+        .set_opportunistic_window(cla_name, target.clone(), Some(duration), until_drained)
+        .await;
+    if let Some(ref p) = target {
+        cla_manager
+            .update_peer_runtime_state(
+                cla_name,
+                p,
+                PeerConnectionStatus::Connected,
+                Some(0),
+                Some(None),
+                Some(None),
+            )
+            .await;
+    }
+    cla_manager
+        .push_console(
+            cla_name,
+            tag,
+            format!(
+                "{tag} contact window active (peer={}, duration={}s)",
+                target.as_deref().unwrap_or("all"),
+                duration.as_secs()
+            ),
+        )
+        .await;
+
+    let mgr = cla_manager.clone();
+    let name = cla_name.to_string();
+    tokio::spawn(async move {
+        let started_at = tokio::time::Instant::now();
+        let mut transport_err: Option<String> = None;
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            }
+            if cancel.is_cancelled() || mgr.is_cla_or_peer_silenced(&name, target.as_deref()).await
+            {
+                break;
+            }
+            let (connected, last_error) = poll_transport().await;
+            if !connected {
+                transport_err =
+                    Some(last_error.unwrap_or_else(|| format!("{tag} transport disconnected")));
+                break;
+            }
+            if !until_drained && started_at.elapsed() >= duration {
+                break;
+            }
+        }
+
+        if !cancel.is_cancelled() {
+            mgr.clear_opportunistic_window(&name, window_gen).await;
+            if let Some(err) = transport_err {
+                if let Some(ref p) = target {
+                    mgr.update_peer_runtime_state(
+                        &name,
+                        p,
+                        PeerConnectionStatus::Disconnected,
+                        Some(0),
+                        Some(None),
+                        Some(Some(err.clone())),
+                    )
+                    .await;
+                }
+                if !mgr.is_cla_or_peer_silenced(&name, None).await {
+                    mgr.set_cla_state(&name, ClaOperationalState::Error, None, Some(err))
+                        .await;
+                }
+            } else {
+                if let Some(ref p) = target {
+                    mgr.update_peer_runtime_state(
+                        &name,
+                        p,
+                        PeerConnectionStatus::Disconnected,
+                        Some(0),
+                        Some(None),
+                        Some(None),
+                    )
+                    .await;
+                }
+                if !mgr.is_cla_or_peer_silenced(&name, None).await {
+                    let next_state = match mgr.get_cla_config(&name).await {
+                        Some(cfg) if cfg.is_scheduled_or_oneshot() => {
+                            ClaOperationalState::IdleScheduled
+                        }
+                        _ => ClaOperationalState::IdleManual,
+                    };
+                    mgr.set_cla_state(&name, next_state, None, None).await;
+                }
+            }
+        }
+    });
+
+    Ok(())
+}
+
 /// Runtime handle for `LtpCla`.
 #[cfg(feature = "cla-ltp")]
-pub struct LtpRuntimeHandle(pub Arc<dtnpm_cla_ltp_kiss::LtpCla>);
+pub struct LtpRuntimeHandle {
+    cla: Arc<dtnpm_cla_ltp_kiss::LtpCla>,
+    cla_manager: ClaManager,
+    cla_name: String,
+    window_cancel: std::sync::Mutex<Option<CancellationToken>>,
+}
+
+#[cfg(feature = "cla-ltp")]
+impl LtpRuntimeHandle {
+    #[must_use]
+    pub fn new(
+        cla: Arc<dtnpm_cla_ltp_kiss::LtpCla>,
+        cla_manager: ClaManager,
+        cla_name: String,
+    ) -> Self {
+        Self {
+            cla,
+            cla_manager,
+            cla_name,
+            window_cancel: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn cancel_active_window(&self) {
+        if let Ok(mut guard) = self.window_cancel.lock()
+            && let Some(tok) = guard.take()
+        {
+            tok.cancel();
+        }
+    }
+}
 
 #[cfg(feature = "cla-ltp")]
 #[async_trait]
 impl ClaRuntimeHandle for LtpRuntimeHandle {
     async fn open_window(
         &self,
-        _peer: Option<String>,
-        _duration: Duration,
-        _until_drained: bool,
+        peer: Option<String>,
+        duration: Duration,
+        until_drained: bool,
     ) -> Result<(), String> {
-        let s = self.0.telemetry_snapshot().await;
-        if !s.transport_connected {
-            return Err(s
-                .last_error
-                .unwrap_or_else(|| "LTP transport is not connected".to_string()));
-        }
-        Ok(())
+        let s = self.cla.telemetry_snapshot().await;
+        let cla = self.cla.clone();
+        open_transport_cla_window(
+            &self.cla_manager,
+            &self.cla_name,
+            "LTP",
+            &self.window_cancel,
+            peer,
+            duration,
+            until_drained,
+            s.transport_connected,
+            s.last_error,
+            "LTP transport is not connected",
+            move || {
+                let cla = cla.clone();
+                async move {
+                    let snap = cla.telemetry_snapshot().await;
+                    (snap.transport_connected, snap.last_error)
+                }
+            },
+        )
+        .await
     }
 
     async fn abort(&self) -> Result<(), String> {
-        self.0.abort_active_sessions().await
+        self.cancel_active_window();
+        self.cla.abort_active_sessions().await
     }
 
     async fn pause(&self) -> Result<(), String> {
-        self.0.pause().await
+        self.cancel_active_window();
+        self.cla.pause().await
+    }
+
+    async fn disable(&self) -> Result<(), String> {
+        self.pause().await
     }
 
     async fn resume(&self) -> Result<(), String> {
-        self.0.resume().await
+        self.cla.resume().await
     }
 
     async fn apply_kiss_hardware(&self, req: KissHardwareRequest) -> Result<(), String> {
-        self.0.apply_kiss_hardware(req).await
+        self.cla.apply_kiss_hardware(req).await
     }
 
     async fn snapshot_tnc(&self) -> TncTelemetryDto {
-        let s = self.0.telemetry_snapshot().await;
+        let s = self.cla.telemetry_snapshot().await;
         TncTelemetryDto {
             online: s.transport_connected,
             sampled_at_ms: Some(s.updated_at_ms),
@@ -1310,50 +1689,102 @@ impl ClaRuntimeHandle for LtpRuntimeHandle {
     }
 
     async fn shutdown_and_unregister(&self) {
-        self.0.unregister().await;
+        self.cancel_active_window();
+        self.cla.unregister().await;
     }
 }
 
 /// Runtime handle for `HqfbpCla`.
 #[cfg(feature = "cla-hqfbp")]
-pub struct HqfbpRuntimeHandle(pub Arc<dtnpm_cla_hqfbp_kiss::HqfbpCla>);
+pub struct HqfbpRuntimeHandle {
+    cla: Arc<dtnpm_cla_hqfbp_kiss::HqfbpCla>,
+    cla_manager: ClaManager,
+    cla_name: String,
+    window_cancel: std::sync::Mutex<Option<CancellationToken>>,
+}
+
+#[cfg(feature = "cla-hqfbp")]
+impl HqfbpRuntimeHandle {
+    #[must_use]
+    pub fn new(
+        cla: Arc<dtnpm_cla_hqfbp_kiss::HqfbpCla>,
+        cla_manager: ClaManager,
+        cla_name: String,
+    ) -> Self {
+        Self {
+            cla,
+            cla_manager,
+            cla_name,
+            window_cancel: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn cancel_active_window(&self) {
+        if let Ok(mut guard) = self.window_cancel.lock()
+            && let Some(tok) = guard.take()
+        {
+            tok.cancel();
+        }
+    }
+}
 
 #[cfg(feature = "cla-hqfbp")]
 #[async_trait]
 impl ClaRuntimeHandle for HqfbpRuntimeHandle {
     async fn open_window(
         &self,
-        _peer: Option<String>,
-        _duration: Duration,
-        _until_drained: bool,
+        peer: Option<String>,
+        duration: Duration,
+        until_drained: bool,
     ) -> Result<(), String> {
-        let s = self.0.telemetry_snapshot().await;
-        if !s.transport_connected {
-            return Err(s
-                .last_error
-                .unwrap_or_else(|| "HQFBP transport is not connected".to_string()));
-        }
-        Ok(())
+        let s = self.cla.telemetry_snapshot().await;
+        let cla = self.cla.clone();
+        open_transport_cla_window(
+            &self.cla_manager,
+            &self.cla_name,
+            "HQFBP",
+            &self.window_cancel,
+            peer,
+            duration,
+            until_drained,
+            s.transport_connected,
+            s.last_error,
+            "HQFBP transport is not connected",
+            move || {
+                let cla = cla.clone();
+                async move {
+                    let snap = cla.telemetry_snapshot().await;
+                    (snap.transport_connected, snap.last_error)
+                }
+            },
+        )
+        .await
     }
 
     async fn abort(&self) -> Result<(), String> {
-        self.0.abort_burst().await
+        self.cancel_active_window();
+        self.cla.abort_burst().await
     }
 
     async fn pause(&self) -> Result<(), String> {
-        self.0.pause().await
+        self.cancel_active_window();
+        self.cla.pause().await
+    }
+
+    async fn disable(&self) -> Result<(), String> {
+        self.pause().await
     }
 
     async fn resume(&self) -> Result<(), String> {
-        self.0.resume().await
+        self.cla.resume().await
     }
 
     async fn apply_kiss_hardware(&self, req: KissHardwareRequest) -> Result<(), String> {
-        self.0.apply_kiss_hardware(req).await
+        self.cla.apply_kiss_hardware(req).await
     }
 
     async fn snapshot_tnc(&self) -> TncTelemetryDto {
-        let s = self.0.telemetry_snapshot().await;
+        let s = self.cla.telemetry_snapshot().await;
         TncTelemetryDto {
             online: s.transport_connected,
             sampled_at_ms: Some(s.updated_at_ms),
@@ -1368,7 +1799,8 @@ impl ClaRuntimeHandle for HqfbpRuntimeHandle {
     }
 
     async fn shutdown_and_unregister(&self) {
-        self.0.unregister().await;
+        self.cancel_active_window();
+        self.cla.unregister().await;
     }
 }
 
@@ -1596,7 +2028,35 @@ impl Cla for ManagedFileCla {
 pub(crate) struct FileClaRuntimeHandle {
     pub(crate) cla_name: String,
     pub(crate) cla: Arc<ManagedFileCla>,
+    pub(crate) cla_manager: ClaManager,
     pub(crate) registry: Arc<tokio::sync::Mutex<crate::file_cla::FileClaPathRegistry>>,
+    pub(crate) window_cancel: std::sync::Mutex<Option<CancellationToken>>,
+}
+
+#[cfg(feature = "cla-file")]
+impl FileClaRuntimeHandle {
+    pub(crate) fn new(
+        cla_name: String,
+        cla: Arc<ManagedFileCla>,
+        cla_manager: ClaManager,
+        registry: Arc<tokio::sync::Mutex<crate::file_cla::FileClaPathRegistry>>,
+    ) -> Self {
+        Self {
+            cla_name,
+            cla,
+            cla_manager,
+            registry,
+            window_cancel: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn cancel_active_window(&self) {
+        if let Ok(mut guard) = self.window_cancel.lock()
+            && let Some(tok) = guard.take()
+        {
+            tok.cancel();
+        }
+    }
 }
 
 #[cfg(feature = "cla-file")]
@@ -1604,14 +2064,32 @@ pub(crate) struct FileClaRuntimeHandle {
 impl ClaRuntimeHandle for FileClaRuntimeHandle {
     async fn open_window(
         &self,
-        _peer: Option<String>,
-        _duration: Duration,
-        _until_drained: bool,
+        peer: Option<String>,
+        duration: Duration,
+        until_drained: bool,
     ) -> Result<(), String> {
-        Ok(())
+        let cla = self.cla.clone();
+        open_transport_cla_window(
+            &self.cla_manager,
+            &self.cla_name,
+            "FILE",
+            &self.window_cancel,
+            peer,
+            duration,
+            until_drained,
+            self.cla.is_active(),
+            None,
+            "File CLA spool is not active",
+            move || {
+                let cla = cla.clone();
+                async move { (cla.is_active(), None) }
+            },
+        )
+        .await
     }
 
     async fn pause(&self) -> Result<(), String> {
+        self.cancel_active_window();
         self.cla.deactivate().await;
         Ok(())
     }
@@ -1638,6 +2116,7 @@ impl ClaRuntimeHandle for FileClaRuntimeHandle {
     }
 
     async fn shutdown_and_unregister(&self) {
+        self.cancel_active_window();
         self.cla.shutdown_and_unregister().await;
         self.registry.lock().await.release(&self.cla_name);
     }
@@ -2154,6 +2633,7 @@ pub(crate) fn apply_default_ltp_state_dir(
         ltp_cfg.session_state_dir = Some(data_dir.join("ltp-state"));
     }
 }
+
 /// Dynamic CLA engine factory used by `ClaManager` for hot-creating/updating CLAs via WebUI/API.
 pub struct HamClaEngineFactory {
     bpa: Arc<OnceCell<Arc<Bpa>>>,
@@ -2383,8 +2863,11 @@ impl ClaEngineFactory for HamClaEngineFactory {
                             cla.set_initial_paused(true);
                         }
                         let init = cla.cla_init();
-                        let handle: Arc<dyn ClaRuntimeHandle> =
-                            Arc::new(LtpRuntimeHandle(cla.clone()));
+                        let handle: Arc<dyn ClaRuntimeHandle> = Arc::new(LtpRuntimeHandle::new(
+                            cla.clone(),
+                            self.cla_manager.clone(),
+                            cfg.name.clone(),
+                        ));
                         (cla, init, "ltp", handle)
                     }
                     #[cfg(feature = "cla-hqfbp")]
@@ -2426,8 +2909,11 @@ impl ClaEngineFactory for HamClaEngineFactory {
                             coordinator_status = Some(coord.status_receiver());
                             pending_coordinators.push(coord);
                         }
-                        let handle: Arc<dyn ClaRuntimeHandle> =
-                            Arc::new(HqfbpRuntimeHandle(cla.clone()));
+                        let handle: Arc<dyn ClaRuntimeHandle> = Arc::new(HqfbpRuntimeHandle::new(
+                            cla.clone(),
+                            self.cla_manager.clone(),
+                            cfg.name.clone(),
+                        ));
                         (cla, init, "hqfbp", handle)
                     }
                     #[cfg(feature = "cla-file")]
@@ -2444,11 +2930,13 @@ impl ClaEngineFactory for HamClaEngineFactory {
                             gate.clone(),
                             cfg.enabled,
                         ));
-                        let handle: Arc<dyn ClaRuntimeHandle> = Arc::new(FileClaRuntimeHandle {
-                            cla_name: cfg.name.clone(),
-                            cla: managed.clone(),
-                            registry: self.file_cla_registry.clone(),
-                        });
+                        let handle: Arc<dyn ClaRuntimeHandle> =
+                            Arc::new(FileClaRuntimeHandle::new(
+                                cfg.name.clone(),
+                                managed.clone(),
+                                self.cla_manager.clone(),
+                                self.file_cla_registry.clone(),
+                            ));
                         let cla_dyn: Arc<dyn Cla> = managed;
                         (cla_dyn, prepared.init, "file-cla", handle)
                     }
