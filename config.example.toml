@@ -65,6 +65,11 @@ address = "127.0.0.1:8088"
 # Directory containing precompiled web assets (embedded by default in releases)
 # static-dir = "web/dist"
 
+# WebUI Authentication & Policy-Based Access Control (PBAC)
+# [auth]
+# Modes: "none" (default), "local" (SQLite Argon2id + HttpOnly cookies), "proxy" (SSOwat/Nginx)
+# mode = "none"
+
 # Convergence Layer Adapters (CLAs)
 # ---------------------------------
 [[clas]]
