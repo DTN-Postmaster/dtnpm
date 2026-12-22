@@ -27,6 +27,7 @@ web-core = ["dep:dtnpm-web-core", "dep:axum"]
 cla-ltp = ["node", "dep:dtnpm-cla-ltp-kiss"]
 cla-hqfbp = ["node", "dep:dtnpm-cla-hqfbp-kiss"]
 cla-mercury = ["node", "dep:dtnpm-cla-mercury-arq"]
+cla-bluetooth = ["node", "dep:dtnpm-cla-cscl-bluetooth"]
 cla-file = ["node", "dep:hardy-file-cla"]
 mod-chat = ["web-core", "dep:dtnpm-mod-chat"]
 mod-files = ["web-core", "dep:dtnpm-mod-files"]
@@ -41,6 +42,7 @@ desktop = [
     "cla-ltp",
     "cla-hqfbp",
     "cla-mercury",
+    "cla-bluetooth",
     "cla-file",
     "mod-chat",
     "mod-files",
@@ -125,6 +127,7 @@ dtnpm-web-core = { path = "../dtnpm-web-core", optional = true }
 dtnpm-cla-ltp-kiss = { path = "../dtnpm-cla-ltp-kiss", default-features = false, features = ["serde"], optional = true }
 dtnpm-cla-hqfbp-kiss = { path = "../dtnpm-cla-hqfbp-kiss", default-features = false, features = ["serde", "serial"], optional = true }
 dtnpm-cla-mercury-arq = { path = "../dtnpm-cla-mercury-arq", default-features = false, optional = true }
+dtnpm-cla-cscl-bluetooth = { path = "../dtnpm-cla-cscl-bluetooth", default-features = false, features = ["serde"], optional = true }
 dtnpm-mod-chat = { path = "../dtnpm-mod-chat", default-features = false, optional = true }
 dtnpm-mod-files = { path = "../dtnpm-mod-files", default-features = false, optional = true }
 dtnpm-mod-senml = { path = "../dtnpm-mod-senml", default-features = false, optional = true }

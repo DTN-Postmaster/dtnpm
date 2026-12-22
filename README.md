@@ -21,9 +21,11 @@ Modular assembly repository for **DTN Postmaster** (`dtnpm`), combining [`dtnpm-
 | Crate | Purpose |
 | --- | --- |
 | [`dtnpm-core`](https://github.com/DTN-Postmaster/dtnpm-core) | Configuration, SQLite storage, routing, CLA manager, BPsec keystore, `BpaClient` |
+| [`dtnpm-cscl`](https://github.com/DTN-Postmaster/dtnpm-cscl) | Shared CSCL-02 (`draft-f4jxq-dtn-cscl-02`) COBS framing, CRC-16, and async session |
 | [`dtnpm-cla-ltp-kiss`](https://github.com/DTN-Postmaster/dtnpm-cla-ltp-kiss) | LTP (RFC 5326 / RFC 7122) engine & UDP/KISS CLA |
 | [`dtnpm-cla-hqfbp-kiss`](https://github.com/DTN-Postmaster/dtnpm-cla-hqfbp-kiss) | HQFBP over KISS TCP / Serial / UDP CLA |
 | [`dtnpm-cla-mercury-arq`](https://github.com/DTN-Postmaster/dtnpm-cla-mercury-arq) | Mercury HF Connected ARQ CLA |
+| [`dtnpm-cla-cscl-bluetooth`](https://github.com/DTN-Postmaster/dtnpm-cla-cscl-bluetooth) | Bluetooth RFCOMM/SPP CSCL-02 CLA |
 | [`dtnpm-web-core`](https://github.com/DTN-Postmaster/dtnpm-web-core) | Axum WebUI server, `WebModule` plugin trait, `/api/capabilities`, Preact shell |
 | [`dtnpm-mod-chat`](https://github.com/DTN-Postmaster/dtnpm-mod-chat) | Fullstack DTN Chat module (`/api/chat/v1/...`) |
 | [`dtnpm-mod-files`](https://github.com/DTN-Postmaster/dtnpm-mod-files) | Fullstack DTN File Transfer module (`/api/files/v1/...`) |
@@ -33,7 +35,7 @@ Modular assembly repository for **DTN Postmaster** (`dtnpm`), combining [`dtnpm-
 
 | Profile / Feature | Contents |
 | --- | --- |
-| `desktop` *(default)* | Full all-in-one station: `node`, `web-core`, `cla-ltp`, `cla-hqfbp`, `cla-mercury`, `mod-chat`, `mod-files`, `mod-senml` |
+| `desktop` *(default)* | Full all-in-one station: `node`, `web-core`, `cla-ltp`, `cla-hqfbp`, `cla-mercury`, `cla-bluetooth`, `mod-chat`, `mod-files`, `mod-senml` |
 | `amsat` | Satellite / AMSAT station: `node`, `web-core`, `cla-ltp`, `cla-hqfbp`, `mod-senml` |
 | `node-headless` | Headless RF/TCPCL router node with gRPC: `node`, `cla-ltp`, `cla-hqfbp`, `cla-mercury` |
 | `webui-remote` | Remote operator console over gRPC: `web-core`, `mod-chat`, `mod-files`, `mod-senml` |

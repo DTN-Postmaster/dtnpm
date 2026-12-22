@@ -670,6 +670,54 @@ impl HamServer {
                             let cla_dyn: Arc<dyn Cla> = cla;
                             (cla_dyn, init, "hqfbp", runtime_handle)
                         }
+                        #[cfg(feature = "cla-bluetooth")]
+                        "cscl-bluetooth" | "bluetooth" => {
+                            let mut bt_cfg = cla_config
+                                .cla_type
+                                .parse_as::<dtnpm_cla_cscl_bluetooth::Config>(cla_type)
+                                .context("Failed to parse Bluetooth CSCL CLA configuration")?
+                                .ok_or_else(|| {
+                                    anyhow::anyhow!(
+                                        "CLA '{}' type mismatch while parsing Bluetooth CSCL configuration",
+                                        cla_config.name
+                                    )
+                                })?;
+                            bt_cfg.validate().with_context(|| {
+                                format!(
+                                    "Invalid Bluetooth CSCL CLA '{}' configuration",
+                                    cla_config.name
+                                )
+                            })?;
+                            if bt_cfg.local_node_id.is_none() {
+                                bt_cfg.local_node_id = Some(config.node_id.clone());
+                            }
+                            info!(
+                                "Initializing Bluetooth CSCL CLA '{}' (peers={})",
+                                cla_config.name,
+                                bt_cfg.peers.len()
+                            );
+                            let cla =
+                                Arc::new(dtnpm_cla_cscl_bluetooth::BluetoothCsclCla::new(bt_cfg));
+                            if !cla_config.enabled {
+                                cla.set_initial_paused(true);
+                            }
+                            let init = cla.cla_init();
+                            let runtime_handle: Arc<
+                                dyn dtnpm_core::cla_supervisor::ClaRuntimeHandle,
+                            > = Arc::new(crate::cla_runtime::BluetoothCsclRuntimeHandle::new(
+                                cla.clone(),
+                            ));
+                            let cla_dyn: Arc<dyn Cla> = cla;
+                            (cla_dyn, init, "cscl-bluetooth", runtime_handle)
+                        }
+                        #[cfg(not(feature = "cla-bluetooth"))]
+                        "cscl-bluetooth" | "bluetooth" => {
+                            warn!(
+                                "Ignoring Bluetooth CSCL CLA '{}': built without 'cla-bluetooth' feature",
+                                cla_config.name
+                            );
+                            continue;
+                        }
                         #[cfg(feature = "cla-file")]
                         "file-cla" | "file" => {
                             let prepared = {
@@ -1996,5 +2044,39 @@ mod tests {
         .unwrap();
         let yaml_cfg = HamConfig::load(Some(&yaml_path)).unwrap();
         assert!(build_grpc_server_config(&yaml_cfg.grpc).is_none());
+    }
+
+    #[cfg(feature = "cla-bluetooth")]
+    #[test]
+    fn test_parse_cscl_bluetooth_cla_config_from_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let toml_path = dir.path().join("bt.toml");
+        std::fs::write(
+            &toml_path,
+            r#"
+node-id = "dtn://bt-test/"
+[[clas]]
+name = "bt0"
+type = "cscl-bluetooth"
+enabled = true
+max-sessions = 8
+[[clas.peers]]
+mac = "04:29:2e:cf:df:b4"
+node-id = "dtn://phone/"
+enabled = true
+"#,
+        )
+        .unwrap();
+        let cfg = HamConfig::load(Some(&toml_path)).unwrap();
+        assert_eq!(cfg.clas.len(), 1);
+        let parsed = cfg.clas[0]
+            .cla_type
+            .parse_as::<dtnpm_cla_cscl_bluetooth::Config>("cscl-bluetooth")
+            .unwrap()
+            .expect("should parse cscl-bluetooth config");
+        parsed.validate().expect("config should validate");
+        assert_eq!(parsed.effective_max_sessions(), 8);
+        assert_eq!(parsed.peers.len(), 1);
+        assert_eq!(parsed.peers[0].mac, "04:29:2e:cf:df:b4");
     }
 }

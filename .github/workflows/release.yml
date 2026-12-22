@@ -153,6 +153,16 @@ jobs:
         with:
           repository: dtn-postmaster/dtnpm-cla-mercury-arq
           path: dtn-postmaster/dtnpm-cla-mercury-arq
+      - name: Checkout dtnpm-cscl
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: dtn-postmaster/dtnpm-cscl
+          path: dtn-postmaster/dtnpm-cscl
+      - name: Checkout dtnpm-cla-cscl-bluetooth
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: dtn-postmaster/dtnpm-cla-cscl-bluetooth
+          path: dtn-postmaster/dtnpm-cla-cscl-bluetooth
       - name: Checkout dtnpm-mod-chat
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -213,6 +223,11 @@ jobs:
       - name: Add protoc to PATH (Unix)
         if: runner.os != 'Windows'
         run: echo "$HOME/.local/protoc/bin" >> "$GITHUB_PATH"
+      - name: Install BlueZ/D-Bus development headers (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libdbus-1-dev pkg-config
       - name: Add protoc to PATH (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -440,6 +455,16 @@ jobs:
         with:
           repository: dtn-postmaster/dtnpm-cla-mercury-arq
           path: dtn-postmaster/dtnpm-cla-mercury-arq
+      - name: Checkout dtnpm-cscl
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: dtn-postmaster/dtnpm-cscl
+          path: dtn-postmaster/dtnpm-cscl
+      - name: Checkout dtnpm-cla-cscl-bluetooth
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: dtn-postmaster/dtnpm-cla-cscl-bluetooth
+          path: dtn-postmaster/dtnpm-cla-cscl-bluetooth
       - name: Checkout dtnpm-mod-chat
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
