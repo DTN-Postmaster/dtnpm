@@ -11,10 +11,12 @@ WORKSPACE_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 REPOS=(
   dtnpm-core
+  dtnpm-cscl
   dtnpm-web-core
   dtnpm-cla-ltp-kiss
   dtnpm-cla-hqfbp-kiss
   dtnpm-cla-mercury-arq
+  dtnpm-cla-cscl-bluetooth
   dtnpm-mod-chat
   dtnpm-mod-files
   dtnpm-mod-senml
@@ -42,10 +44,10 @@ Arguments:
 Options:
   --dry-run      Print planned edits and checks without modifying files or tags.
   --no-build     Skip WebUI build and offline Cargo.lock refresh.
-  --tag          Verify all 16 repos are clean and create annotated tag v<version>.
+  --tag          Verify all 18 repos are clean and create annotated tag v<version>.
   --force-tag    Replace existing local tag v<version> (requires --tag).
   --verify       Verify manifests, lockfiles, and changelog match <version>.
-  --check-tags   With --verify, also assert all 16 repos are clean and tagged v<version> at HEAD.
+  --check-tags   With --verify, also assert all 18 repos are clean and tagged v<version> at HEAD.
   -h, --help     Show this help message.
 EOF
 }
@@ -356,7 +358,7 @@ if [[ "$DO_TAG" == "true" ]]; then
    git -C "$WORKSPACE_ROOT/dtnpm-mod-rego-routing" push origin main
    git -C "$WORKSPACE_ROOT/dtnpm" push origin main
 2. Push tags on sibling repos:
-   for d in dtnpm-core dtnpm-web-core dtnpm-cla-ltp-kiss dtnpm-cla-hqfbp-kiss dtnpm-cla-mercury-arq dtnpm-mod-chat dtnpm-mod-files dtnpm-mod-senml dtnpm-mod-rego-routing dtnpm-app-basket dtnpm-skills dtnpm-skills-dev template-dtnpm-app template-dtnpm-cla template-dtnpm-mod; do
+   for d in dtnpm-core dtnpm-cscl dtnpm-web-core dtnpm-cla-ltp-kiss dtnpm-cla-hqfbp-kiss dtnpm-cla-mercury-arq dtnpm-cla-cscl-bluetooth dtnpm-mod-chat dtnpm-mod-files dtnpm-mod-senml dtnpm-mod-rego-routing dtnpm-app-basket dtnpm-skills dtnpm-skills-dev template-dtnpm-app template-dtnpm-cla template-dtnpm-mod; do
      git -C "$WORKSPACE_ROOT/\$d" push origin $TAG_NAME
    done
 3. Push $TAG_NAME on dtnpm last to trigger release.yml:
