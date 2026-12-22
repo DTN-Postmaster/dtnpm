@@ -1694,6 +1694,94 @@ impl ClaRuntimeHandle for LtpRuntimeHandle {
     }
 }
 
+/// Runtime handle for `BluetoothCsclCla`.
+#[cfg(feature = "cla-bluetooth")]
+pub struct BluetoothCsclRuntimeHandle {
+    cla: Arc<dtnpm_cla_cscl_bluetooth::BluetoothCsclCla>,
+}
+
+#[cfg(feature = "cla-bluetooth")]
+impl BluetoothCsclRuntimeHandle {
+    #[must_use]
+    pub fn new(cla: Arc<dtnpm_cla_cscl_bluetooth::BluetoothCsclCla>) -> Self {
+        Self { cla }
+    }
+}
+
+#[cfg(feature = "cla-bluetooth")]
+#[async_trait]
+impl ClaRuntimeHandle for BluetoothCsclRuntimeHandle {
+    async fn open_window(
+        &self,
+        peer: Option<String>,
+        _duration: Duration,
+        _until_drained: bool,
+    ) -> Result<(), String> {
+        if let Some(mac) = peer {
+            self.cla
+                .connect_peer(&mac, None)
+                .await
+                .map_err(|e| e.to_string())?;
+        } else {
+            let macs = self.cla.enabled_peer_macs();
+            if !macs.is_empty() {
+                let mut any_ok = false;
+                let mut last_err: Option<String> = None;
+                for mac in macs {
+                    match self.cla.connect_peer(&mac, None).await {
+                        Ok(()) => any_ok = true,
+                        Err(e) => last_err = Some(e.to_string()),
+                    }
+                }
+                if !any_ok && let Some(err) = last_err {
+                    return Err(err);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn abort(&self) -> Result<(), String> {
+        self.cla
+            .abort_active_sessions()
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn pause(&self) -> Result<(), String> {
+        self.cla.pause().await.map_err(|e| e.to_string())
+    }
+
+    async fn disable(&self) -> Result<(), String> {
+        self.cla.disable().await.map_err(|e| e.to_string())
+    }
+
+    async fn resume(&self) -> Result<(), String> {
+        self.cla.resume().await.map_err(|e| e.to_string())
+    }
+
+    async fn enable(&self) -> Result<(), String> {
+        self.cla.enable().await.map_err(|e| e.to_string())
+    }
+
+    async fn snapshot_tnc(&self) -> TncTelemetryDto {
+        let snap = self.cla.snapshot().await.unwrap_or_default();
+        TncTelemetryDto {
+            online: !snap.paused && !snap.disabled,
+            sampled_at_ms: Some(now_epoch_ms()),
+            protocol: "cscl-bluetooth".to_string(),
+            tx_frames: snap.tx_frames,
+            rx_frames: snap.rx_frames,
+            ..Default::default()
+        }
+    }
+
+    async fn shutdown_and_unregister(&self) {
+        use hardy_bpa::cla::Cla;
+        self.cla.on_unregister().await;
+    }
+}
+
 /// Runtime handle for `HqfbpCla`.
 #[cfg(feature = "cla-hqfbp")]
 pub struct HqfbpRuntimeHandle {
@@ -2915,6 +3003,25 @@ impl ClaEngineFactory for HamClaEngineFactory {
                             cfg.name.clone(),
                         ));
                         (cla, init, "hqfbp", handle)
+                    }
+                    #[cfg(feature = "cla-bluetooth")]
+                    "cscl-bluetooth" | "bluetooth" => {
+                        let bt_cfg = cfg
+                            .cla_type
+                            .parse_as::<dtnpm_cla_cscl_bluetooth::Config>(cla_type)
+                            .context("Failed to parse Bluetooth CSCL CLA configuration")?
+                            .ok_or_else(|| anyhow::anyhow!("CLA '{}' type mismatch", cfg.name))?;
+                        bt_cfg
+                            .validate()
+                            .context("Invalid Bluetooth CSCL CLA configuration")?;
+                        let cla = Arc::new(dtnpm_cla_cscl_bluetooth::BluetoothCsclCla::new(bt_cfg));
+                        if !cfg.enabled {
+                            cla.set_initial_paused(true);
+                        }
+                        let init = cla.cla_init();
+                        let handle: Arc<dyn ClaRuntimeHandle> =
+                            Arc::new(BluetoothCsclRuntimeHandle::new(cla.clone()));
+                        (cla, init, "cscl-bluetooth", handle)
                     }
                     #[cfg(feature = "cla-file")]
                     "file-cla" | "file" => {
