@@ -197,7 +197,9 @@ mod tests {
     use hardy_bpv7::eid::Eid;
     use std::time::Duration;
 
-    fn build_test_bundles() -> anyhow::Result<(Eid, Vec<u8>, Vec<u8>, KeyStore, KeyStore)> {
+    type TestBundleFixture = (Eid, Vec<u8>, Vec<u8>, KeyStore, KeyStore);
+
+    fn build_test_bundles() -> anyhow::Result<TestBundleFixture> {
         let source: Eid = "dtn://node1/service".parse()?;
         let destination: Eid = "dtn://node2/service".parse()?;
         let (_, unsigned_raw) = Builder::new(source.clone(), destination)
