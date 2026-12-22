@@ -390,29 +390,8 @@ async fn test_four_station_chain_route_free_dtntrigger_reply() {
             .expect("chmod trigger script");
     }
 
-    let mut trigger_child = AsyncCommand::new(env!("CARGO_BIN_EXE_dtntrigger"))
-        .env("HOME", temp_home.path())
-        .args([
-            "-p",
-            &grpc_d.to_string(),
-            "-e",
-            "responder",
-            "-c",
-            script_path.to_str().expect("utf8 script path"),
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn dtntrigger");
-
-    let mut dtnprint_child = AsyncCommand::new(env!("CARGO_BIN_EXE_dtnprint"))
-        .env("HOME", temp_home.path())
-        .args(["-p", &grpc_a.to_string(), "-s", "client"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn dtnprint");
-
+    let mut trigger_child: Option<tokio::process::Child> = None;
+    let mut dtnprint_child: Option<tokio::process::Child> = None;
     let mut drain_handles = Vec::new();
 
     let test_res: Result<(), String> = async {
@@ -433,10 +412,26 @@ async fn test_four_station_chain_route_free_dtntrigger_reply() {
         // Allow Rego peer-observer route updates along the 4-station chain to settle
         tokio::time::sleep(Duration::from_millis(200)).await;
 
-        let trigger_stderr = trigger_child
+        let mut trigger = AsyncCommand::new(env!("CARGO_BIN_EXE_dtntrigger"))
+            .env("HOME", temp_home.path())
+            .args([
+                "-p",
+                &grpc_d.to_string(),
+                "-e",
+                "responder",
+                "-c",
+                script_path.to_str().expect("utf8 script path"),
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("spawn dtntrigger: {e}"))?;
+
+        let trigger_stderr = trigger
             .stderr
             .take()
             .ok_or_else(|| "missing dtntrigger stderr".to_string())?;
+        trigger_child = Some(trigger);
         let trigger_reader = wait_for_stderr_line(
             trigger_stderr,
             "Listening for trigger events on:",
@@ -445,10 +440,23 @@ async fn test_four_station_chain_route_free_dtntrigger_reply() {
         .await?;
         drain_handles.push(spawn_stderr_drain(trigger_reader));
 
-        let dtnprint_stderr = dtnprint_child
+        let mut dtnprint = AsyncCommand::new(env!("CARGO_BIN_EXE_dtnprint"))
+            .env("HOME", temp_home.path())
+            .args(["-p", &grpc_a.to_string(), "-s", "client"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("spawn dtnprint: {e}"))?;
+
+        let dtnprint_stderr = dtnprint
             .stderr
             .take()
             .ok_or_else(|| "missing dtnprint stderr".to_string())?;
+        let dtnprint_stdout = dtnprint
+            .stdout
+            .take()
+            .ok_or_else(|| "dtnprint stdout missing".to_string())?;
+        dtnprint_child = Some(dtnprint);
         let dtnprint_reader =
             wait_for_stderr_line(dtnprint_stderr, "Listening for bundles on:", "dtnprint").await?;
         drain_handles.push(spawn_stderr_drain(dtnprint_reader));
@@ -495,11 +503,7 @@ async fn test_four_station_chain_route_free_dtntrigger_reply() {
             }
         }
 
-        let stdout_pipe = dtnprint_child
-            .stdout
-            .take()
-            .ok_or_else(|| "dtnprint stdout missing".to_string())?;
-        let mut reader = BufReader::new(stdout_pipe);
+        let mut reader = BufReader::new(dtnprint_stdout);
         let mut captured = String::new();
         let _ = tokio::time::timeout(Duration::from_secs(20), async {
             let mut line = String::new();
@@ -531,10 +535,14 @@ async fn test_four_station_chain_route_free_dtntrigger_reply() {
     }
     .await;
 
-    let _ = dtnprint_child.kill().await;
-    let _ = dtnprint_child.wait().await;
-    let _ = trigger_child.kill().await;
-    let _ = trigger_child.wait().await;
+    if let Some(mut child) = dtnprint_child {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+    if let Some(mut child) = trigger_child {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
     for h in drain_handles {
         h.abort();
     }
