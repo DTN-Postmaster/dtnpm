@@ -64,6 +64,11 @@ jobs:
         with:
           repository: dtn-postmaster/dtnpm-cla-cscl-bluetooth
           path: dtn-postmaster/dtnpm-cla-cscl-bluetooth
+      - name: Checkout dtnpm-cla-aprs-kiss
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: dtn-postmaster/dtnpm-cla-aprs-kiss
+          path: dtn-postmaster/dtnpm-cla-aprs-kiss
       - name: Checkout dtnpm-mod-chat
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -195,6 +200,11 @@ jobs:
         with:
           repository: dtn-postmaster/dtnpm-cla-cscl-bluetooth
           path: dtn-postmaster/dtnpm-cla-cscl-bluetooth
+      - name: Checkout dtnpm-cla-aprs-kiss
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: dtn-postmaster/dtnpm-cla-aprs-kiss
+          path: dtn-postmaster/dtnpm-cla-aprs-kiss
       - name: Checkout dtnpm-mod-chat
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -317,6 +327,11 @@ jobs:
         with:
           repository: dtn-postmaster/dtnpm-cla-cscl-bluetooth
           path: dtn-postmaster/dtnpm-cla-cscl-bluetooth
+      - name: Checkout dtnpm-cla-aprs-kiss
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: dtn-postmaster/dtnpm-cla-aprs-kiss
+          path: dtn-postmaster/dtnpm-cla-aprs-kiss
       - name: Checkout dtnpm-mod-chat
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

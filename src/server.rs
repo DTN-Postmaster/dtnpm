@@ -269,6 +269,13 @@ impl HamServer {
         ));
         builder = builder.routing_agent("ham_routes".to_string(), route_manager.clone());
 
+        #[cfg(feature = "cla-aprs")]
+        let aprs_routes_agent = {
+            let agent = Arc::new(crate::cla_runtime::AprsExplicitRoutesAgent::new());
+            builder = builder.routing_agent("aprs_explicit_routes".to_string(), agent.clone());
+            agent
+        };
+
         #[cfg(feature = "mod-rego-routing")]
         let rego_module = {
             let rego_yaml = config.rego_routing.as_ref();
@@ -326,6 +333,8 @@ impl HamServer {
             )> = None;
             let mut cla_coord_cmds = Vec::new();
             let cla_aliases = cla_config.effective_aliases();
+            #[cfg(feature = "cla-aprs")]
+            let mut extra_cla_aliases: Vec<String> = Vec::new();
             let gate = if cla_config.enabled {
                 dtnpm_core::cla_observer::ClaLifecycleGate::new()
             } else {
@@ -718,6 +727,34 @@ impl HamServer {
                             );
                             continue;
                         }
+                        #[cfg(feature = "cla-aprs")]
+                        "aprs-kiss" | "aprs" => {
+                            let built = crate::cla_runtime::init_aprs_kiss_cla(
+                                &cla_config,
+                                cla_type,
+                                config.callsign.as_deref(),
+                                Some(&config.node_id),
+                                &cla_manager,
+                                &aprs_routes_agent,
+                            )
+                            .await?;
+                            extra_cla_aliases = built.extra_aliases;
+                            if let Some(coord) = built.coordinator {
+                                let ctrl = coord.control_handle();
+                                cla_coord_cmds.push(ctrl.clone());
+                                cla_coord_handles = Some((ctrl, coord.status_receiver()));
+                                coordinators.push((coord, cancel_rx.clone()));
+                            }
+                            (built.cla, built.init, "aprs-kiss", built.runtime_handle)
+                        }
+                        #[cfg(not(feature = "cla-aprs"))]
+                        "aprs-kiss" | "aprs" => {
+                            warn!(
+                                "Ignoring APRS KISS CLA '{}': built without 'cla-aprs' feature",
+                                cla_config.name
+                            );
+                            continue;
+                        }
                         #[cfg(feature = "cla-file")]
                         "file-cla" | "file" => {
                             let prepared = {
@@ -762,6 +799,13 @@ impl HamServer {
             let inner_observer: Option<
                 Arc<dyn dtnpm_core::cla_observer::PeerObserver>,
             > = None;
+            #[cfg(feature = "cla-aprs")]
+            let cla_aliases = if extra_cla_aliases.is_empty() {
+                cla_aliases
+            } else {
+                crate::cla_runtime::merge_cla_aliases(&cla_aliases, &extra_cla_aliases)
+            };
+
             let observer: Arc<dyn dtnpm_core::cla_observer::PeerObserver> = Arc::new(
                 crate::cla_runtime::ClaProgressObserver::new(cla_manager.clone(), inner_observer),
             );
@@ -816,6 +860,8 @@ impl HamServer {
             config.storage.effective_data_dir(),
             #[cfg(feature = "cla-file")]
             file_cla_registry,
+            #[cfg(feature = "cla-aprs")]
+            aprs_routes_agent,
             #[cfg(feature = "mod-rego-routing")]
             Some(rego_module.engine().clone()),
         ));
@@ -2078,5 +2124,53 @@ enabled = true
         assert_eq!(parsed.effective_max_sessions(), 8);
         assert_eq!(parsed.peers.len(), 1);
         assert_eq!(parsed.peers[0].mac, "04:29:2e:cf:df:b4");
+    }
+
+    #[cfg(feature = "cla-aprs")]
+    #[test]
+    fn test_parse_aprs_kiss_cla_config_and_explicit_destinations_from_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let toml_path = dir.path().join("aprs.toml");
+        std::fs::write(
+            &toml_path,
+            r#"
+node-id = "dtn://n0call-2/"
+callsign = "N0CALL-10"
+[[clas]]
+name = "aprs0"
+type = "aprs-kiss"
+enabled = true
+aliases = ["2M", "VHF"]
+kiss-addr = "127.0.0.1:8001"
+callsign = "N0CALL-10"
+local-callsigns = ["N0CALL"]
+local-target-eid = "dtn://n0call-2/chat"
+tx-path = ["WIDE1-1", "WIDE2-1"]
+explicit-destinations = ["F4ABC-7", "dtn://k2stat/**"]
+"#,
+        )
+        .unwrap();
+        let cfg = HamConfig::load(Some(&toml_path)).unwrap();
+        assert_eq!(cfg.clas.len(), 1);
+        let parsed = cfg.clas[0]
+            .cla_type
+            .parse_as::<dtnpm_cla_aprs_kiss::Config>("aprs-kiss")
+            .unwrap()
+            .expect("should parse aprs-kiss config");
+        parsed.validate().expect("config should validate");
+        assert_eq!(parsed.callsign, "N0CALL-10");
+        assert_eq!(parsed.local_callsigns, vec!["N0CALL".to_string()]);
+        assert_eq!(
+            parsed.local_target_eid.as_deref(),
+            Some("dtn://n0call-2/chat")
+        );
+        assert_eq!(parsed.tx_path, vec!["WIDE1-1", "WIDE2-1"]);
+
+        let routes =
+            crate::cla_runtime::parse_aprs_explicit_routes(&cfg.clas[0], &parsed.gateway_peer_eid)
+                .expect("explicit routes should parse");
+        assert_eq!(routes.len(), 2);
+        assert_eq!(routes[0].0.to_string(), "dtn://f4abc-7/chat");
+        assert_eq!(routes[1].0.to_string(), "dtn://k2stat/**");
     }
 }

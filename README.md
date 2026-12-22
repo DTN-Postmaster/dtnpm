@@ -26,6 +26,7 @@ Modular assembly repository for **DTN Postmaster** (`dtnpm`), combining [`dtnpm-
 | [`dtnpm-cla-hqfbp-kiss`](https://github.com/DTN-Postmaster/dtnpm-cla-hqfbp-kiss) | HQFBP over KISS TCP / Serial / UDP CLA |
 | [`dtnpm-cla-mercury-arq`](https://github.com/DTN-Postmaster/dtnpm-cla-mercury-arq) | Mercury HF Connected ARQ CLA |
 | [`dtnpm-cla-cscl-bluetooth`](https://github.com/DTN-Postmaster/dtnpm-cla-cscl-bluetooth) | Bluetooth RFCOMM/SPP CSCL-02 CLA |
+| [`dtnpm-cla-aprs-kiss`](https://github.com/DTN-Postmaster/dtnpm-cla-aprs-kiss) | APRS/AX.25 over Direwolf KISS TCP CLA (Chat & SenML ingress with Rego policy) |
 | [`dtnpm-web-core`](https://github.com/DTN-Postmaster/dtnpm-web-core) | Axum WebUI server, `WebModule` plugin trait, `/api/capabilities`, Preact shell |
 | [`dtnpm-mod-chat`](https://github.com/DTN-Postmaster/dtnpm-mod-chat) | Fullstack DTN Chat module (`/api/chat/v1/...`) |
 | [`dtnpm-mod-files`](https://github.com/DTN-Postmaster/dtnpm-mod-files) | Fullstack DTN File Transfer module (`/api/files/v1/...`) |
@@ -35,9 +36,9 @@ Modular assembly repository for **DTN Postmaster** (`dtnpm`), combining [`dtnpm-
 
 | Profile / Feature | Contents |
 | --- | --- |
-| `desktop` *(default)* | Full all-in-one station: `node`, `web-core`, `cla-ltp`, `cla-hqfbp`, `cla-mercury`, `cla-bluetooth`, `mod-chat`, `mod-files`, `mod-senml` |
+| `desktop` *(default)* | Full all-in-one station: `node`, `web-core`, `cla-ltp`, `cla-hqfbp`, `cla-mercury`, `cla-bluetooth`, `cla-aprs`, `mod-chat`, `mod-files`, `mod-senml` |
 | `amsat` | Satellite / AMSAT station: `node`, `web-core`, `cla-ltp`, `cla-hqfbp`, `mod-senml` |
-| `node-headless` | Headless RF/TCPCL router node with gRPC: `node`, `cla-ltp`, `cla-hqfbp`, `cla-mercury` |
+| `node-headless` | Headless RF/TCPCL router node with gRPC: `node`, `cla-ltp`, `cla-hqfbp`, `cla-mercury`, `cla-aprs` |
 | `webui-remote` | Remote operator console over gRPC: `web-core`, `mod-chat`, `mod-files`, `mod-senml` |
 | `minimal` | Minimal station with BPA, CLI utilities, and Rego routing/WebUI: `node`, `cli`, `mod-rego-routing` |
 | `cli` *(default)* | Enables `dtnpm` CLI entrypoint and the 10 utility binaries |
