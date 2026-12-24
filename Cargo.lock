@@ -1026,6 +1026,7 @@ dependencies = [
  "clap",
  "config",
  "directories 5.0.1",
+ "dtnpm-cla-aprs-kiss",
  "dtnpm-cla-cscl-bluetooth",
  "dtnpm-cla-hqfbp-kiss",
  "dtnpm-cla-ltp-kiss",
@@ -1062,6 +1063,23 @@ dependencies = [
  "tower",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "dtnpm-cla-aprs-kiss"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "dtnpm-core",
+ "hardy-bpa",
+ "hardy-bpv7",
+ "regorus",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

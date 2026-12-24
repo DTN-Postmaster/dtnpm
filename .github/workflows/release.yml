@@ -163,6 +163,11 @@ jobs:
         with:
           repository: dtn-postmaster/dtnpm-cla-cscl-bluetooth
           path: dtn-postmaster/dtnpm-cla-cscl-bluetooth
+      - name: Checkout dtnpm-cla-aprs-kiss
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: dtn-postmaster/dtnpm-cla-aprs-kiss
+          path: dtn-postmaster/dtnpm-cla-aprs-kiss
       - name: Checkout dtnpm-mod-chat
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -364,7 +369,7 @@ jobs:
             cp "target/${MATRIX_TARGET}/release/${bin}" "$PKG_DIR/bin/"
           done
           cp QUICKSTART.md config.example.yaml config.example.toml dtnpm.service dtn-hdy-ham.service README.md CHANGELOG.md LICENSE.md SECURITY.md "$PKG_DIR/"
-          cp docs/cla-mercury-arq.md docs/cla-mercury-broadcast-ltp-kiss.md "$PKG_DIR/docs/"
+          cp docs/cla-aprs-kiss.md docs/cla-cscl-bluetooth.md docs/cla-mercury-arq.md docs/cla-mercury-broadcast-ltp-kiss.md "$PKG_DIR/docs/"
           cp -r examples "$PKG_DIR/"
           cp -r web/dist "$PKG_DIR/web/"
           tar czf "$ARCHIVE" "$PKG_DIR"
@@ -395,7 +400,7 @@ jobs:
             Copy-Item "target/$env:MATRIX_TARGET/release/$bin.exe" "$pkgDir/bin/"
           }
           Copy-Item QUICKSTART.md, config.example.yaml, config.example.toml, README.md, CHANGELOG.md, LICENSE.md, SECURITY.md "$pkgDir/"
-          Copy-Item docs/cla-mercury-arq.md, docs/cla-mercury-broadcast-ltp-kiss.md "$pkgDir/docs/"
+          Copy-Item docs/cla-aprs-kiss.md, docs/cla-cscl-bluetooth.md, docs/cla-mercury-arq.md, docs/cla-mercury-broadcast-ltp-kiss.md "$pkgDir/docs/"
           Copy-Item -Recurse examples "$pkgDir/examples"
           Copy-Item -Recurse web/dist "$pkgDir/web/dist"
           Compress-Archive -Path $pkgDir -DestinationPath $archive -Force
@@ -465,6 +470,11 @@ jobs:
         with:
           repository: dtn-postmaster/dtnpm-cla-cscl-bluetooth
           path: dtn-postmaster/dtnpm-cla-cscl-bluetooth
+      - name: Checkout dtnpm-cla-aprs-kiss
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: dtn-postmaster/dtnpm-cla-aprs-kiss
+          path: dtn-postmaster/dtnpm-cla-aprs-kiss
       - name: Checkout dtnpm-mod-chat
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

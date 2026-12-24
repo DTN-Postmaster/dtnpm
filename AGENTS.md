@@ -1,7 +1,7 @@
 # Agent Guide — `dtnpm`
 
 ## 🎯 Mission
-Provide the standalone `dtnpm` BPA daemon, the interactive configuration assistant (`wizard`), the DTN command-line utilities (`dtnprint`, `dtnsend`, `dtnquery`, `dtntrigger`, `dtnping`, `dtnfiles`, `dtnforward`, `dtnbib`, `hdy-stats`), as well as the orchestration of convergence layers (`dtnpm-cla-ltp-kiss`, `dtnpm-cla-hqfbp-kiss`, `dtnpm-cla-mercury-arq`, `dtnpm-cla-cscl-bluetooth`), WebUI modules (`dtnpm-web-core`, `dtnpm-mod-*`), and the Basket application (`dtnpm-app-basket`), interacting directly with `hardy`'s DTN BPv7 implementation.
+Provide the standalone `dtnpm` BPA daemon, the interactive configuration assistant (`wizard`), the DTN command-line utilities (`dtnprint`, `dtnsend`, `dtnquery`, `dtntrigger`, `dtnping`, `dtnfiles`, `dtnforward`, `dtnbib`, `hdy-stats`), as well as the orchestration of convergence layers (`dtnpm-cla-ltp-kiss`, `dtnpm-cla-hqfbp-kiss`, `dtnpm-cla-mercury-arq`, `dtnpm-cla-cscl-bluetooth`, `dtnpm-cla-aprs-kiss`), WebUI modules (`dtnpm-web-core`, `dtnpm-mod-*`), and the Basket application (`dtnpm-app-basket`), interacting directly with `hardy`'s DTN BPv7 implementation.
 
 ---
 
@@ -107,6 +107,7 @@ Before ANY task finalization or commit proposal, you must run:
 - `../dtnpm-cla-hqfbp-kiss`: HQFBP radio convergence layer over KISS TCP/Serial/UDP with FEC error correction.
 - `../dtnpm-cla-mercury-arq`: Mercury ARQ connected HF radio convergence layer.
 - `../dtnpm-cla-cscl-bluetooth`: Bluetooth RFCOMM/SPP CSCL-02 convergence layer.
+- `../dtnpm-cla-aprs-kiss`: APRS/AX.25 over Direwolf KISS TCP convergence layer (Phase 1 `/chat` + Phase 2 SenML ingress with `dtn.aprs.ingress` Rego policy).
 - `../dtnpm-mod-chat`: BPSec-secured DTN instant messaging WebUI application module.
 - `../dtnpm-mod-files`: DTN file sharing and transfer WebUI application module with quota controls.
 - `../dtnpm-mod-rego-routing`: OPA/Rego bundle filtering and dynamic routing WebUI module (Station sub-tab).

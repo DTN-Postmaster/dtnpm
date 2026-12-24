@@ -1782,6 +1782,605 @@ impl ClaRuntimeHandle for BluetoothCsclRuntimeHandle {
     }
 }
 
+/// Priority used for explicit APRS destination routes (matches specific static routes in `RouteManager`).
+#[cfg(feature = "cla-aprs")]
+const APRS_EXPLICIT_ROUTE_PRIORITY: u32 = 100;
+
+/// Single Hardy RIB route entry derived from an `aprs-kiss` CLA's explicit destinations.
+#[cfg(feature = "cla-aprs")]
+pub(crate) type AprsExplicitRoute = (
+    hardy_eid_patterns::EidPattern,
+    hardy_bpa::routing::RouteAction,
+    u32,
+);
+
+/// Merges two CLA alias lists into a sorted, deduplicated uppercase list.
+#[cfg(feature = "cla-aprs")]
+#[must_use]
+pub(crate) fn merge_cla_aliases(base: &[String], extra: &[String]) -> Vec<String> {
+    let mut set = std::collections::BTreeSet::new();
+    for raw in base.iter().chain(extra.iter()) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            set.insert(trimmed.to_ascii_uppercase());
+        }
+    }
+    set.into_iter().collect()
+}
+
+/// Parses optional `explicit-destinations` / `explicit_destinations` (or `routes`) configured
+/// directly on an `aprs-kiss` CLA entry into Hardy RIB `(EidPattern, RouteAction::Via, priority)` tuples.
+///
+/// Bare amateur callsigns (e.g. `"N0COLL"`, `"F4ABC-7"`) are mapped to `dtn://<callsign>/chat`
+/// so non-`/chat` traffic can still fall back to other CLAs, while explicit BPv7 patterns
+/// (e.g. `"dtn://n0coll/**"`) are honored verbatim (and guarded by upstream Rego filtering).
+#[cfg(feature = "cla-aprs")]
+pub(crate) fn parse_aprs_explicit_routes(
+    cla_config: &ClaConfig,
+    gateway_peer_eid: &str,
+) -> anyhow::Result<Vec<AprsExplicitRoute>> {
+    let ClaType::Other { config, .. } = &cla_config.cla_type else {
+        return Ok(Vec::new());
+    };
+    let Some(obj) = config.as_object() else {
+        return Ok(Vec::new());
+    };
+    let raw_entries = obj
+        .get("explicit-destinations")
+        .or_else(|| obj.get("explicit_destinations"))
+        .or_else(|| obj.get("routes"));
+    let Some(arr) = raw_entries.and_then(|v| v.as_array()) else {
+        return Ok(Vec::new());
+    };
+    if arr.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let gateway_norm = dtnpm_core::normalize_eid(gateway_peer_eid);
+    let gateway_eid: hardy_bpv7::eid::Eid = gateway_norm.parse().with_context(|| {
+        format!(
+            "Invalid APRS gateway peer EID '{}' for CLA '{}'",
+            gateway_peer_eid, cla_config.name
+        )
+    })?;
+
+    let mut out = Vec::with_capacity(arr.len());
+    for entry in arr {
+        let raw = entry.as_str().ok_or_else(|| {
+            anyhow::anyhow!(
+                "APRS CLA '{}' explicit-destinations entries must be strings",
+                cla_config.name
+            )
+        })?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!(
+                "APRS CLA '{}' explicit-destinations must not contain empty entries",
+                cla_config.name
+            );
+        }
+        let pattern_str = if trimmed.starts_with("dtn:") || trimmed.starts_with("ipn:") {
+            match trimmed {
+                "dtn://**" => "dtn:**".to_string(),
+                "ipn://**" => "ipn:**".to_string(),
+                other => other.to_string(),
+            }
+        } else {
+            let node = dtnpm_cla_aprs_kiss::callsign_to_dtn_node(trimmed).with_context(|| {
+                format!(
+                    "Invalid APRS explicit destination callsign '{}' in CLA '{}'",
+                    trimmed, cla_config.name
+                )
+            })?;
+            format!("dtn://{node}/chat")
+        };
+        let pattern: hardy_eid_patterns::EidPattern = pattern_str.parse().with_context(|| {
+            format!(
+                "Invalid explicit destination EID pattern '{}' in APRS CLA '{}'",
+                pattern_str, cla_config.name
+            )
+        })?;
+        out.push((
+            pattern,
+            hardy_bpa::routing::RouteAction::Via(gateway_eid.clone()),
+            APRS_EXPLICIT_ROUTE_PRIORITY,
+        ));
+    }
+    Ok(out)
+}
+
+/// Lightweight in-memory Hardy [`hardy_bpa::routing::RoutingAgent`] installing explicit
+/// destination routes declared on `aprs-kiss` CLAs without mutating persisted `[[routes]]`.
+#[cfg(feature = "cla-aprs")]
+#[derive(Default)]
+pub struct AprsExplicitRoutesAgent {
+    routes_by_cla: tokio::sync::RwLock<std::collections::HashMap<String, Vec<AprsExplicitRoute>>>,
+    sink: tokio::sync::RwLock<Option<Arc<dyn hardy_bpa::routing::RoutingSink>>>,
+}
+
+#[cfg(feature = "cla-aprs")]
+impl AprsExplicitRoutesAgent {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub async fn set_cla_routes(&self, cla_name: &str, routes: Vec<AprsExplicitRoute>) {
+        let old = {
+            let mut guard = self.routes_by_cla.write().await;
+            if routes.is_empty() {
+                guard.remove(cla_name).unwrap_or_default()
+            } else {
+                guard
+                    .insert(cla_name.to_string(), routes.clone())
+                    .unwrap_or_default()
+            }
+        };
+        let sink_opt = self.sink.read().await.clone();
+        if let Some(sink) = sink_opt {
+            for (pat, act, prio) in &old {
+                let _ = sink.remove_route(pat, act, *prio).await;
+            }
+            for (pat, act, prio) in &routes {
+                if let Err(e) = sink.add_route(pat.clone(), act.clone(), *prio).await {
+                    warn!(
+                        cla = %cla_name,
+                        pattern = %pat,
+                        "Failed to install explicit APRS destination route: {e}"
+                    );
+                }
+            }
+        }
+    }
+
+    pub async fn clear_cla_routes(&self, cla_name: &str) {
+        self.set_cla_routes(cla_name, Vec::new()).await;
+    }
+}
+
+#[cfg(feature = "cla-aprs")]
+#[async_trait]
+impl hardy_bpa::routing::RoutingAgent for AprsExplicitRoutesAgent {
+    async fn on_register(
+        &self,
+        sink: Box<dyn hardy_bpa::routing::RoutingSink>,
+        _node_ids: &[NodeId],
+    ) {
+        let sink_arc: Arc<dyn hardy_bpa::routing::RoutingSink> = Arc::from(sink);
+        let initial: Vec<(String, Vec<AprsExplicitRoute>)> = {
+            let guard = self.routes_by_cla.read().await;
+            guard.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+        };
+        for (cla_name, routes) in initial {
+            for (pat, act, prio) in routes {
+                if let Err(e) = sink_arc.add_route(pat.clone(), act, prio).await {
+                    warn!(
+                        cla = %cla_name,
+                        pattern = %pat,
+                        "Failed to install initial explicit APRS destination route: {e}"
+                    );
+                }
+            }
+        }
+        *self.sink.write().await = Some(sink_arc);
+    }
+
+    async fn on_unregister(&self) {
+        *self.sink.write().await = None;
+    }
+}
+
+/// Runtime handle for `AprsKissCla` supporting active-gated explicit routes,
+/// scheduled/one-shot dormancy, and bounded `open_window(duration)` activation.
+#[cfg(feature = "cla-aprs")]
+pub struct AprsKissRuntimeHandle {
+    cla: Arc<dtnpm_cla_aprs_kiss::AprsKissCla>,
+    cla_manager: Option<ClaManager>,
+    explicit_routes: Option<(Arc<AprsExplicitRoutesAgent>, String)>,
+    configured_routes: Vec<AprsExplicitRoute>,
+    scheduled_or_oneshot: bool,
+    window_cancel: Arc<tokio::sync::Mutex<Option<CancellationToken>>>,
+    lifecycle_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+#[cfg(feature = "cla-aprs")]
+impl AprsKissRuntimeHandle {
+    #[must_use]
+    pub fn new(cla: Arc<dtnpm_cla_aprs_kiss::AprsKissCla>) -> Self {
+        Self {
+            cla,
+            cla_manager: None,
+            explicit_routes: None,
+            configured_routes: Vec::new(),
+            scheduled_or_oneshot: false,
+            window_cancel: Arc::new(tokio::sync::Mutex::new(None)),
+            lifecycle_lock: Arc::new(tokio::sync::Mutex::new(())),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn with_explicit_routes(
+        cla: Arc<dtnpm_cla_aprs_kiss::AprsKissCla>,
+        cla_manager: Option<ClaManager>,
+        routes_agent: Arc<AprsExplicitRoutesAgent>,
+        cla_name: String,
+        configured_routes: Vec<AprsExplicitRoute>,
+        scheduled_or_oneshot: bool,
+    ) -> Self {
+        Self {
+            cla,
+            cla_manager,
+            explicit_routes: Some((routes_agent, cla_name)),
+            configured_routes,
+            scheduled_or_oneshot,
+            window_cancel: Arc::new(tokio::sync::Mutex::new(None)),
+            lifecycle_lock: Arc::new(tokio::sync::Mutex::new(())),
+        }
+    }
+
+    async fn cancel_active_window(&self) {
+        if let Some(tok) = self.window_cancel.lock().await.take() {
+            tok.cancel();
+        }
+    }
+
+    async fn install_explicit_routes(&self) {
+        if let Some((ref agent, ref cla_name)) = self.explicit_routes
+            && !self.configured_routes.is_empty()
+        {
+            agent
+                .set_cla_routes(cla_name, self.configured_routes.clone())
+                .await;
+        }
+    }
+
+    async fn withdraw_explicit_routes(&self) {
+        if let Some((ref agent, ref cla_name)) = self.explicit_routes {
+            agent.clear_cla_routes(cla_name).await;
+        }
+    }
+
+    async fn start_scheduled_window(&self) -> Result<(), String> {
+        let _guard = self.lifecycle_lock.lock().await;
+        self.cancel_active_window().await;
+        self.cla.enable().await.map_err(|e| e.to_string())?;
+        self.cla.resume().await.map_err(|e| e.to_string())?;
+        self.install_explicit_routes().await;
+        Ok(())
+    }
+
+    async fn end_scheduled_window(&self) -> Result<(), String> {
+        let _guard = self.lifecycle_lock.lock().await;
+        self.cancel_active_window().await;
+        self.withdraw_explicit_routes().await;
+        self.cla.pause().await.map_err(|e| e.to_string())
+    }
+
+    pub async fn disconnect(&self) -> Result<(), String> {
+        let _guard = self.lifecycle_lock.lock().await;
+        self.cancel_active_window().await;
+        self.withdraw_explicit_routes().await;
+        self.cla.disconnect().await.map_err(|e| e.to_string())
+    }
+
+    pub async fn connect(&self) -> Result<(), String> {
+        let _guard = self.lifecycle_lock.lock().await;
+        self.cla.connect().await.map_err(|e| e.to_string())?;
+        if self
+            .cla
+            .snapshot()
+            .await
+            .is_some_and(|s| !s.disabled && !s.paused)
+        {
+            self.install_explicit_routes().await;
+        }
+        Ok(())
+    }
+
+    pub async fn close(&self) {
+        let _guard = self.lifecycle_lock.lock().await;
+        self.cancel_active_window().await;
+        self.withdraw_explicit_routes().await;
+        self.cla.close().await;
+    }
+
+    pub async fn state(&self) -> dtnpm_cla_aprs_kiss::ClaLifecycleState {
+        self.cla.state().await
+    }
+
+    pub async fn snapshot(&self) -> Option<dtnpm_cla_aprs_kiss::DriverSnapshot> {
+        self.cla.snapshot().await
+    }
+}
+
+#[cfg(feature = "cla-aprs")]
+#[async_trait]
+impl ClaRuntimeHandle for AprsKissRuntimeHandle {
+    async fn open_window(
+        &self,
+        _peer: Option<String>,
+        duration: Duration,
+        _until_drained: bool,
+    ) -> Result<(), String> {
+        let _guard = self.lifecycle_lock.lock().await;
+        self.cancel_active_window().await;
+        self.cla.enable().await.map_err(|e| e.to_string())?;
+        self.cla.resume().await.map_err(|e| e.to_string())?;
+        self.install_explicit_routes().await;
+
+        if !duration.is_zero() {
+            let cancel = CancellationToken::new();
+            *self.window_cancel.lock().await = Some(cancel.clone());
+            let window_gen = match (&self.cla_manager, &self.explicit_routes) {
+                (Some(mgr), Some((_, cla_name))) => Some(
+                    mgr.set_opportunistic_window(cla_name, None, Some(duration), false)
+                        .await,
+                ),
+                _ => None,
+            };
+
+            let cla = self.cla.clone();
+            let explicit_routes = self.explicit_routes.clone();
+            let window_cancel = self.window_cancel.clone();
+            let lifecycle_lock = self.lifecycle_lock.clone();
+            let cla_manager = self.cla_manager.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return,
+                    _ = tokio::time::sleep(duration) => {}
+                }
+                let _guard = lifecycle_lock.lock().await;
+                if cancel.is_cancelled() {
+                    return;
+                }
+                *window_cancel.lock().await = None;
+                if let Some((ref agent, ref cla_name)) = explicit_routes {
+                    agent.clear_cla_routes(cla_name).await;
+                }
+                let _ = cla.pause().await;
+                if let (Some(mgr), Some((_, cla_name)), Some(win_gen)) =
+                    (cla_manager, explicit_routes, window_gen)
+                {
+                    mgr.clear_opportunistic_window(&cla_name, win_gen).await;
+                }
+            });
+        }
+        Ok(())
+    }
+
+    async fn abort(&self) -> Result<(), String> {
+        let _guard = self.lifecycle_lock.lock().await;
+        self.cancel_active_window().await;
+        self.withdraw_explicit_routes().await;
+        self.cla.abort().await.map_err(|e| e.to_string())
+    }
+
+    async fn pause(&self) -> Result<(), String> {
+        let _guard = self.lifecycle_lock.lock().await;
+        self.cancel_active_window().await;
+        self.withdraw_explicit_routes().await;
+        self.cla.pause().await.map_err(|e| e.to_string())
+    }
+
+    async fn disable(&self) -> Result<(), String> {
+        let _guard = self.lifecycle_lock.lock().await;
+        self.cancel_active_window().await;
+        self.withdraw_explicit_routes().await;
+        self.cla.disable().await.map_err(|e| e.to_string())
+    }
+
+    async fn resume(&self) -> Result<(), String> {
+        let _guard = self.lifecycle_lock.lock().await;
+        self.cancel_active_window().await;
+        if self.scheduled_or_oneshot {
+            // Scheduled/one-shot CLAs remain dormant until a scheduled or manual window opens.
+            return Ok(());
+        }
+        self.cla.resume().await.map_err(|e| e.to_string())?;
+        if self
+            .cla
+            .snapshot()
+            .await
+            .is_some_and(|s| !s.disabled && !s.paused)
+        {
+            self.install_explicit_routes().await;
+        }
+        Ok(())
+    }
+
+    async fn enable(&self) -> Result<(), String> {
+        let _guard = self.lifecycle_lock.lock().await;
+        self.cancel_active_window().await;
+        if self.scheduled_or_oneshot {
+            // Scheduled/one-shot CLAs stay dormant until ContactCoordinator or open_window fires.
+            return Ok(());
+        }
+        self.cla.enable().await.map_err(|e| e.to_string())?;
+        self.cla.resume().await.map_err(|e| e.to_string())?;
+        if self
+            .cla
+            .snapshot()
+            .await
+            .is_some_and(|s| !s.disabled && !s.paused)
+        {
+            self.install_explicit_routes().await;
+        }
+        Ok(())
+    }
+
+    async fn snapshot_tnc(&self) -> TncTelemetryDto {
+        let snap = self.cla.snapshot().await.unwrap_or_default();
+        TncTelemetryDto {
+            online: snap.connected && !snap.paused && !snap.disabled,
+            sampled_at_ms: Some(now_epoch_ms()),
+            protocol: "aprs-kiss".to_string(),
+            tx_frames: snap.tx_frames,
+            rx_frames: snap.rx_frames,
+            retries: snap.reconnect_attempts,
+            ..Default::default()
+        }
+    }
+
+    async fn shutdown_and_unregister(&self) {
+        self.close().await;
+    }
+}
+
+/// [`ContactExecutionEndpoint`] bridging `ContactCoordinator` scheduled/opportunistic
+/// windows into [`AprsKissRuntimeHandle`].
+#[cfg(feature = "cla-aprs")]
+struct AprsContactEndpoint {
+    handle: Arc<AprsKissRuntimeHandle>,
+}
+
+#[cfg(feature = "cla-aprs")]
+#[async_trait]
+impl dtnpm_core::coordinator::ContactExecutionEndpoint for AprsContactEndpoint {
+    async fn start_contact(
+        &self,
+        _callsign: &str,
+        _node_id: Option<&NodeId>,
+    ) -> Result<(), String> {
+        self.handle.start_scheduled_window().await
+    }
+
+    async fn end_contact(&self, _callsign: &str) -> Result<(), String> {
+        self.handle.end_scheduled_window().await
+    }
+
+    async fn is_active(&self) -> bool {
+        self.handle
+            .cla
+            .snapshot()
+            .await
+            .is_some_and(|s| s.connected && !s.paused && !s.disabled)
+    }
+}
+
+/// Result of shared `aprs-kiss` CLA initialization for both startup and hot-registration.
+#[cfg(feature = "cla-aprs")]
+pub(crate) struct BuiltAprsKissCla {
+    pub(crate) cla: Arc<dyn Cla>,
+    pub(crate) init: ClaInit,
+    pub(crate) extra_aliases: Vec<String>,
+    pub(crate) runtime_handle: Arc<dyn ClaRuntimeHandle>,
+    pub(crate) coordinator: Option<ContactCoordinator>,
+}
+
+/// Shared initialization for `aprs-kiss` / `aprs` CLAs used by both `HamServer::new`
+/// and `HamClaEngineFactory::build_and_register`.
+#[cfg(feature = "cla-aprs")]
+pub(crate) async fn init_aprs_kiss_cla(
+    cla_config: &ClaConfig,
+    cla_type: &str,
+    root_callsign: Option<&str>,
+    local_node_id: Option<&str>,
+    cla_manager: &ClaManager,
+    aprs_routes_agent: &Arc<AprsExplicitRoutesAgent>,
+) -> anyhow::Result<BuiltAprsKissCla> {
+    let mut aprs_cfg = cla_config
+        .cla_type
+        .parse_as::<dtnpm_cla_aprs_kiss::Config>(cla_type)
+        .context("Failed to parse APRS KISS CLA configuration")?
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "CLA '{}' type mismatch while parsing APRS KISS configuration",
+                cla_config.name
+            )
+        })?;
+    if aprs_cfg.callsign.trim().is_empty()
+        && let Some(cs) = root_callsign
+    {
+        aprs_cfg.callsign = cs.to_string();
+    }
+    if aprs_cfg.local_node_id.is_none()
+        && let Some(nid) = local_node_id
+    {
+        aprs_cfg.local_node_id = Some(nid.to_string());
+    }
+    if aprs_cfg.max_retries.is_none() {
+        aprs_cfg.max_retries = cla_config.max_retries;
+    }
+
+    let explicit_routes = parse_aprs_explicit_routes(cla_config, &aprs_cfg.gateway_peer_eid)?;
+    let scheduled_or_oneshot = cla_config.is_scheduled_or_oneshot();
+    let start_dormant = !cla_config.enabled || scheduled_or_oneshot;
+    let callsign_for_target = aprs_cfg.callsign.clone();
+    let gateway_node_for_target = aprs_cfg.gateway_peer_node_id().ok();
+
+    info!(
+        "Initializing APRS KISS CLA '{}' (callsign={}, kiss_addr={}, gateway={}, explicit_routes={}, dormant={})",
+        cla_config.name,
+        aprs_cfg.callsign,
+        aprs_cfg.kiss_addr,
+        aprs_cfg.gateway_peer_eid,
+        explicit_routes.len(),
+        start_dormant
+    );
+
+    let cla = Arc::new(
+        dtnpm_cla_aprs_kiss::AprsKissCla::new(aprs_cfg).with_context(|| {
+            format!("Invalid APRS KISS CLA '{}' configuration", cla_config.name)
+        })?,
+    );
+    if start_dormant {
+        cla.set_initial_paused(true);
+        aprs_routes_agent.clear_cla_routes(&cla_config.name).await;
+    } else {
+        aprs_routes_agent
+            .set_cla_routes(&cla_config.name, explicit_routes.clone())
+            .await;
+    }
+
+    let extra_aliases = cla.aliases();
+    let init = cla.cla_init();
+    let typed_handle = Arc::new(AprsKissRuntimeHandle::with_explicit_routes(
+        cla.clone(),
+        Some(cla_manager.clone()),
+        aprs_routes_agent.clone(),
+        cla_config.name.clone(),
+        explicit_routes,
+        scheduled_or_oneshot,
+    ));
+
+    let coordinator = if let Some(ref sched) = cla_config.schedule
+        && let Some((schedule, sched_retries)) = parse_schedule_config(sched)
+    {
+        let endpoint = Arc::new(AuxProcessEndpointWrapper {
+            inner: Arc::new(AprsContactEndpoint {
+                handle: typed_handle.clone(),
+            }),
+            cla_manager: cla_manager.clone(),
+            cla_name: cla_config.name.clone(),
+        });
+        let target = ContactTarget {
+            callsign: callsign_for_target,
+            node_id: gateway_node_for_target,
+            schedule,
+            grace_period: Duration::ZERO,
+            backoff: BackoffConfig::with_bounds(
+                Duration::from_secs(2),
+                Duration::from_secs(60),
+                sched_retries.or(cla_config.max_retries),
+            ),
+        };
+        Some(ContactCoordinator::new(endpoint, vec![target]))
+    } else {
+        None
+    };
+
+    let runtime_handle: Arc<dyn ClaRuntimeHandle> = typed_handle;
+    let cla_dyn: Arc<dyn Cla> = cla;
+    Ok(BuiltAprsKissCla {
+        cla: cla_dyn,
+        init,
+        extra_aliases,
+        runtime_handle,
+        coordinator,
+    })
+}
+
 /// Runtime handle for `HqfbpCla`.
 #[cfg(feature = "cla-hqfbp")]
 pub struct HqfbpRuntimeHandle {
@@ -2730,6 +3329,8 @@ pub struct HamClaEngineFactory {
     data_dir: std::path::PathBuf,
     #[cfg(feature = "cla-file")]
     file_cla_registry: Arc<tokio::sync::Mutex<crate::file_cla::FileClaPathRegistry>>,
+    #[cfg(feature = "cla-aprs")]
+    aprs_routes_agent: Arc<AprsExplicitRoutesAgent>,
     #[cfg(feature = "mod-rego-routing")]
     rego_engine: Option<Arc<dtnpm_mod_rego_routing::RegoRoutingEngine>>,
 }
@@ -2743,6 +3344,7 @@ impl HamClaEngineFactory {
         #[cfg(feature = "cla-file")] file_cla_registry: Arc<
             tokio::sync::Mutex<crate::file_cla::FileClaPathRegistry>,
         >,
+        #[cfg(feature = "cla-aprs")] aprs_routes_agent: Arc<AprsExplicitRoutesAgent>,
         #[cfg(feature = "mod-rego-routing")] rego_engine: Option<
             Arc<dtnpm_mod_rego_routing::RegoRoutingEngine>,
         >,
@@ -2754,6 +3356,8 @@ impl HamClaEngineFactory {
             data_dir,
             #[cfg(feature = "cla-file")]
             file_cla_registry,
+            #[cfg(feature = "cla-aprs")]
+            aprs_routes_agent,
             #[cfg(feature = "mod-rego-routing")]
             rego_engine,
         }
@@ -2780,6 +3384,8 @@ impl ClaEngineFactory for HamClaEngineFactory {
             .clone();
 
         let cla_aliases = cfg.effective_aliases();
+        #[cfg(feature = "cla-aprs")]
+        let mut extra_cla_aliases: Vec<String> = Vec::new();
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let mut coordinator_cmd = None;
         let mut coordinator_cmds = Vec::new();
@@ -3023,6 +3629,27 @@ impl ClaEngineFactory for HamClaEngineFactory {
                             Arc::new(BluetoothCsclRuntimeHandle::new(cla.clone()));
                         (cla, init, "cscl-bluetooth", handle)
                     }
+                    #[cfg(feature = "cla-aprs")]
+                    "aprs-kiss" | "aprs" => {
+                        let built = init_aprs_kiss_cla(
+                            cfg,
+                            cla_type,
+                            root_callsign,
+                            None,
+                            &self.cla_manager,
+                            &self.aprs_routes_agent,
+                        )
+                        .await?;
+                        extra_cla_aliases = built.extra_aliases;
+                        if let Some(coord) = built.coordinator {
+                            let ctrl = coord.control_handle();
+                            coordinator_cmd = Some(ctrl.clone());
+                            coordinator_cmds.push(ctrl);
+                            coordinator_status = Some(coord.status_receiver());
+                            pending_coordinators.push(coord);
+                        }
+                        (built.cla, built.init, "aprs-kiss", built.runtime_handle)
+                    }
                     #[cfg(feature = "cla-file")]
                     "file-cla" | "file" => {
                         let prepared = {
@@ -3059,6 +3686,13 @@ impl ClaEngineFactory for HamClaEngineFactory {
             self.rego_engine.clone().map(|e| e as Arc<dyn PeerObserver>);
         #[cfg(not(feature = "mod-rego-routing"))]
         let inner_observer: Option<Arc<dyn PeerObserver>> = None;
+
+        #[cfg(feature = "cla-aprs")]
+        let cla_aliases = if extra_cla_aliases.is_empty() {
+            cla_aliases
+        } else {
+            merge_cla_aliases(&cla_aliases, &extra_cla_aliases)
+        };
 
         let observer: Arc<dyn PeerObserver> = Arc::new(ClaProgressObserver::new(
             self.cla_manager.clone(),
