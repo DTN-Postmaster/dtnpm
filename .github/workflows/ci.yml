@@ -29,66 +29,92 @@ jobs:
           repository: loic-fejoz/hqfbp-rs
           path: hqfbp-rs
           ref: feat/remove-max-payload-size
+      - name: Resolve sibling branch refs
+        id: sibling-refs
+        env:
+          HEAD_REF: ${{ github.head_ref || github.ref_name }}
+          OWNER: dtn-postmaster
+        run: |
+          for repo in dtnpm-core dtnpm-web-core dtnpm-cla-ltp-kiss dtnpm-cla-hqfbp-kiss dtnpm-cla-mercury-arq dtnpm-cscl dtnpm-cla-cscl-bluetooth dtnpm-cla-aprs-kiss dtnpm-mod-chat dtnpm-mod-files dtnpm-mod-senml dtnpm-mod-rego-routing; do
+            if [ -n "$HEAD_REF" ] && [ "$HEAD_REF" != "main" ] && [ "$HEAD_REF" != "master" ] \
+              && git ls-remote --exit-code --heads "https://github.com/${OWNER}/${repo}.git" -- "refs/heads/${HEAD_REF}" >/dev/null 2>&1; then
+              echo "${repo}=${HEAD_REF}" >> "$GITHUB_OUTPUT"
+            else
+              echo "${repo}=main" >> "$GITHUB_OUTPUT"
+            fi
+          done
       - name: Checkout dtnpm-core
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: dtn-postmaster/dtnpm-core
           path: dtn-postmaster/dtnpm-core
+          ref: ${{ steps.sibling-refs.outputs.dtnpm-core }}
       - name: Checkout dtnpm-web-core
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: dtn-postmaster/dtnpm-web-core
           path: dtn-postmaster/dtnpm-web-core
+          ref: ${{ steps.sibling-refs.outputs.dtnpm-web-core }}
       - name: Checkout dtnpm-cla-ltp-kiss
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: dtn-postmaster/dtnpm-cla-ltp-kiss
           path: dtn-postmaster/dtnpm-cla-ltp-kiss
+          ref: ${{ steps.sibling-refs.outputs.dtnpm-cla-ltp-kiss }}
       - name: Checkout dtnpm-cla-hqfbp-kiss
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: dtn-postmaster/dtnpm-cla-hqfbp-kiss
           path: dtn-postmaster/dtnpm-cla-hqfbp-kiss
+          ref: ${{ steps.sibling-refs.outputs.dtnpm-cla-hqfbp-kiss }}
       - name: Checkout dtnpm-cla-mercury-arq
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: dtn-postmaster/dtnpm-cla-mercury-arq
           path: dtn-postmaster/dtnpm-cla-mercury-arq
+          ref: ${{ steps.sibling-refs.outputs.dtnpm-cla-mercury-arq }}
       - name: Checkout dtnpm-cscl
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: dtn-postmaster/dtnpm-cscl
           path: dtn-postmaster/dtnpm-cscl
+          ref: ${{ steps.sibling-refs.outputs.dtnpm-cscl }}
       - name: Checkout dtnpm-cla-cscl-bluetooth
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: dtn-postmaster/dtnpm-cla-cscl-bluetooth
           path: dtn-postmaster/dtnpm-cla-cscl-bluetooth
+          ref: ${{ steps.sibling-refs.outputs.dtnpm-cla-cscl-bluetooth }}
       - name: Checkout dtnpm-cla-aprs-kiss
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: dtn-postmaster/dtnpm-cla-aprs-kiss
           path: dtn-postmaster/dtnpm-cla-aprs-kiss
+          ref: ${{ steps.sibling-refs.outputs.dtnpm-cla-aprs-kiss }}
       - name: Checkout dtnpm-mod-chat
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: dtn-postmaster/dtnpm-mod-chat
           path: dtn-postmaster/dtnpm-mod-chat
+          ref: ${{ steps.sibling-refs.outputs.dtnpm-mod-chat }}
       - name: Checkout dtnpm-mod-files
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: dtn-postmaster/dtnpm-mod-files
           path: dtn-postmaster/dtnpm-mod-files
+          ref: ${{ steps.sibling-refs.outputs.dtnpm-mod-files }}
       - name: Checkout dtnpm-mod-senml
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: dtn-postmaster/dtnpm-mod-senml
           path: dtn-postmaster/dtnpm-mod-senml
+          ref: ${{ steps.sibling-refs.outputs.dtnpm-mod-senml }}
       - name: Checkout dtnpm-mod-rego-routing
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: dtn-postmaster/dtnpm-mod-rego-routing
           path: dtn-postmaster/dtnpm-mod-rego-routing
+          ref: ${{ steps.sibling-refs.outputs.dtnpm-mod-rego-routing }}
       - name: Checkout dtnpm
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -165,66 +191,92 @@ jobs:
           repository: loic-fejoz/hqfbp-rs
           path: hqfbp-rs
           ref: feat/remove-max-payload-size
+      - name: Resolve sibling branch refs
+        id: sibling-refs
+        env:
+          HEAD_REF: ${{ github.head_ref || github.ref_name }}
+          OWNER: dtn-postmaster
+        run: |
+          for repo in dtnpm-core dtnpm-web-core dtnpm-cla-ltp-kiss dtnpm-cla-hqfbp-kiss dtnpm-cla-mercury-arq dtnpm-cscl dtnpm-cla-cscl-bluetooth dtnpm-cla-aprs-kiss dtnpm-mod-chat dtnpm-mod-files dtnpm-mod-senml dtnpm-mod-rego-routing; do
+            if [ -n "$HEAD_REF" ] && [ "$HEAD_REF" != "main" ] && [ "$HEAD_REF" != "master" ] \
+              && git ls-remote --exit-code --heads "https://github.com/${OWNER}/${repo}.git" -- "refs/heads/${HEAD_REF}" >/dev/null 2>&1; then
+              echo "${repo}=${HEAD_REF}" >> "$GITHUB_OUTPUT"
+            else
+              echo "${repo}=main" >> "$GITHUB_OUTPUT"
+            fi
+          done
       - name: Checkout dtnpm-core
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: dtn-postmaster/dtnpm-core
           path: dtn-postmaster/dtnpm-core
+          ref: ${{ steps.sibling-refs.outputs.dtnpm-core }}
       - name: Checkout dtnpm-web-core
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: dtn-postmaster/dtnpm-web-core
           path: dtn-postmaster/dtnpm-web-core
+          ref: ${{ steps.sibling-refs.outputs.dtnpm-web-core }}
       - name: Checkout dtnpm-cla-ltp-kiss
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: dtn-postmaster/dtnpm-cla-ltp-kiss
           path: dtn-postmaster/dtnpm-cla-ltp-kiss
+          ref: ${{ steps.sibling-refs.outputs.dtnpm-cla-ltp-kiss }}
       - name: Checkout dtnpm-cla-hqfbp-kiss
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: dtn-postmaster/dtnpm-cla-hqfbp-kiss
           path: dtn-postmaster/dtnpm-cla-hqfbp-kiss
+          ref: ${{ steps.sibling-refs.outputs.dtnpm-cla-hqfbp-kiss }}
       - name: Checkout dtnpm-cla-mercury-arq
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: dtn-postmaster/dtnpm-cla-mercury-arq
           path: dtn-postmaster/dtnpm-cla-mercury-arq
+          ref: ${{ steps.sibling-refs.outputs.dtnpm-cla-mercury-arq }}
       - name: Checkout dtnpm-cscl
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: dtn-postmaster/dtnpm-cscl
           path: dtn-postmaster/dtnpm-cscl
+          ref: ${{ steps.sibling-refs.outputs.dtnpm-cscl }}
       - name: Checkout dtnpm-cla-cscl-bluetooth
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: dtn-postmaster/dtnpm-cla-cscl-bluetooth
           path: dtn-postmaster/dtnpm-cla-cscl-bluetooth
+          ref: ${{ steps.sibling-refs.outputs.dtnpm-cla-cscl-bluetooth }}
       - name: Checkout dtnpm-cla-aprs-kiss
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: dtn-postmaster/dtnpm-cla-aprs-kiss
           path: dtn-postmaster/dtnpm-cla-aprs-kiss
+          ref: ${{ steps.sibling-refs.outputs.dtnpm-cla-aprs-kiss }}
       - name: Checkout dtnpm-mod-chat
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: dtn-postmaster/dtnpm-mod-chat
           path: dtn-postmaster/dtnpm-mod-chat
+          ref: ${{ steps.sibling-refs.outputs.dtnpm-mod-chat }}
       - name: Checkout dtnpm-mod-files
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: dtn-postmaster/dtnpm-mod-files
           path: dtn-postmaster/dtnpm-mod-files
+          ref: ${{ steps.sibling-refs.outputs.dtnpm-mod-files }}
       - name: Checkout dtnpm-mod-senml
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: dtn-postmaster/dtnpm-mod-senml
           path: dtn-postmaster/dtnpm-mod-senml
+          ref: ${{ steps.sibling-refs.outputs.dtnpm-mod-senml }}
       - name: Checkout dtnpm-mod-rego-routing
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: dtn-postmaster/dtnpm-mod-rego-routing
           path: dtn-postmaster/dtnpm-mod-rego-routing
+          ref: ${{ steps.sibling-refs.outputs.dtnpm-mod-rego-routing }}
       - name: Checkout dtnpm
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -292,66 +344,92 @@ jobs:
           repository: loic-fejoz/hqfbp-rs
           path: hqfbp-rs
           ref: feat/remove-max-payload-size
+      - name: Resolve sibling branch refs
+        id: sibling-refs
+        env:
+          HEAD_REF: ${{ github.head_ref || github.ref_name }}
+          OWNER: dtn-postmaster
+        run: |
+          for repo in dtnpm-core dtnpm-web-core dtnpm-cla-ltp-kiss dtnpm-cla-hqfbp-kiss dtnpm-cla-mercury-arq dtnpm-cscl dtnpm-cla-cscl-bluetooth dtnpm-cla-aprs-kiss dtnpm-mod-chat dtnpm-mod-files dtnpm-mod-senml dtnpm-mod-rego-routing; do
+            if [ -n "$HEAD_REF" ] && [ "$HEAD_REF" != "main" ] && [ "$HEAD_REF" != "master" ] \
+              && git ls-remote --exit-code --heads "https://github.com/${OWNER}/${repo}.git" -- "refs/heads/${HEAD_REF}" >/dev/null 2>&1; then
+              echo "${repo}=${HEAD_REF}" >> "$GITHUB_OUTPUT"
+            else
+              echo "${repo}=main" >> "$GITHUB_OUTPUT"
+            fi
+          done
       - name: Checkout dtnpm-core
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: dtn-postmaster/dtnpm-core
           path: dtn-postmaster/dtnpm-core
+          ref: ${{ steps.sibling-refs.outputs.dtnpm-core }}
       - name: Checkout dtnpm-web-core
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: dtn-postmaster/dtnpm-web-core
           path: dtn-postmaster/dtnpm-web-core
+          ref: ${{ steps.sibling-refs.outputs.dtnpm-web-core }}
       - name: Checkout dtnpm-cla-ltp-kiss
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: dtn-postmaster/dtnpm-cla-ltp-kiss
           path: dtn-postmaster/dtnpm-cla-ltp-kiss
+          ref: ${{ steps.sibling-refs.outputs.dtnpm-cla-ltp-kiss }}
       - name: Checkout dtnpm-cla-hqfbp-kiss
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: dtn-postmaster/dtnpm-cla-hqfbp-kiss
           path: dtn-postmaster/dtnpm-cla-hqfbp-kiss
+          ref: ${{ steps.sibling-refs.outputs.dtnpm-cla-hqfbp-kiss }}
       - name: Checkout dtnpm-cla-mercury-arq
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: dtn-postmaster/dtnpm-cla-mercury-arq
           path: dtn-postmaster/dtnpm-cla-mercury-arq
+          ref: ${{ steps.sibling-refs.outputs.dtnpm-cla-mercury-arq }}
       - name: Checkout dtnpm-cscl
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: dtn-postmaster/dtnpm-cscl
           path: dtn-postmaster/dtnpm-cscl
+          ref: ${{ steps.sibling-refs.outputs.dtnpm-cscl }}
       - name: Checkout dtnpm-cla-cscl-bluetooth
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: dtn-postmaster/dtnpm-cla-cscl-bluetooth
           path: dtn-postmaster/dtnpm-cla-cscl-bluetooth
+          ref: ${{ steps.sibling-refs.outputs.dtnpm-cla-cscl-bluetooth }}
       - name: Checkout dtnpm-cla-aprs-kiss
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: dtn-postmaster/dtnpm-cla-aprs-kiss
           path: dtn-postmaster/dtnpm-cla-aprs-kiss
+          ref: ${{ steps.sibling-refs.outputs.dtnpm-cla-aprs-kiss }}
       - name: Checkout dtnpm-mod-chat
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: dtn-postmaster/dtnpm-mod-chat
           path: dtn-postmaster/dtnpm-mod-chat
+          ref: ${{ steps.sibling-refs.outputs.dtnpm-mod-chat }}
       - name: Checkout dtnpm-mod-files
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: dtn-postmaster/dtnpm-mod-files
           path: dtn-postmaster/dtnpm-mod-files
+          ref: ${{ steps.sibling-refs.outputs.dtnpm-mod-files }}
       - name: Checkout dtnpm-mod-senml
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: dtn-postmaster/dtnpm-mod-senml
           path: dtn-postmaster/dtnpm-mod-senml
+          ref: ${{ steps.sibling-refs.outputs.dtnpm-mod-senml }}
       - name: Checkout dtnpm-mod-rego-routing
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: dtn-postmaster/dtnpm-mod-rego-routing
           path: dtn-postmaster/dtnpm-mod-rego-routing
+          ref: ${{ steps.sibling-refs.outputs.dtnpm-mod-rego-routing }}
       - name: Checkout dtnpm
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
