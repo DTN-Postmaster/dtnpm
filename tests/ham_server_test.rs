@@ -212,6 +212,7 @@ async fn test_ham_web_api_routes() {
         web: Some(dtnpm::config::WebConfig {
             address: "127.0.0.1:0".parse().unwrap(),
             static_dir: std::path::PathBuf::from("../dtnpm-web-core/ui/dist"),
+            ..Default::default()
         }),
         ..Default::default()
     };

@@ -43,6 +43,7 @@ async fn test_bundle_inspector_endpoints_and_lifecycle() {
         web: Some(dtnpm::config::WebConfig {
             address: "127.0.0.1:0".parse().unwrap(),
             static_dir: std::path::PathBuf::from("../dtnpm-web-core/ui/dist"),
+            ..Default::default()
         }),
         ..Default::default()
     };
@@ -239,6 +240,7 @@ async fn test_in_memory_bundle_inspector_and_connect_peer() {
         web: Some(dtnpm::config::WebConfig {
             address: "127.0.0.1:0".parse().unwrap(),
             static_dir: std::path::PathBuf::from("../dtnpm-web-core/ui/dist"),
+            ..Default::default()
         }),
         ..Default::default()
     };
@@ -344,6 +346,7 @@ async fn test_mercury_arq_peer_registered_in_cla_manager_and_connect_endpoint() 
         web: Some(dtnpm::config::WebConfig {
             address: "127.0.0.1:0".parse().unwrap(),
             static_dir: std::path::PathBuf::from("../dtnpm-web-core/ui/dist"),
+            ..Default::default()
         }),
         ..Default::default()
     };

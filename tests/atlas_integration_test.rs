@@ -405,6 +405,7 @@ async fn test_web_api_atlas_query_on_dtn_only_station() {
         web: Some(dtnpm::config::WebConfig {
             address: "127.0.0.1:0".parse().unwrap(),
             static_dir: std::path::PathBuf::from("../dtnpm-web-core/ui/dist"),
+            ..Default::default()
         }),
         atlas: AtlasYamlConfig {
             enabled: true,
