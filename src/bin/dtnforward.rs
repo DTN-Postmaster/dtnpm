@@ -12,6 +12,8 @@ use hardy_bpv7::eid::{Eid, Service};
 use std::sync::Arc;
 use tokio::sync::OnceCell;
 
+const DEFAULT_MAX_BUNDLE_SIZE_MB: u64 = 64;
+
 /// Decodes a standard BIBE-PDU administrative record (`[64443, [tx_id, retx_time, bundle_bytes]]`)
 /// and extracts the encapsulated inner bundle bytes.
 fn parse_bibe_pdu(payload_data: &[u8]) -> Result<Vec<u8>, hardy_cbor::decode::Error> {
@@ -188,6 +190,10 @@ struct Args {
     #[arg(long = "raw")]
     raw: bool,
 
+    /// Maximum accepted bundle size in MiB before buffering (default = 64, 0 = unlimited)
+    #[arg(long = "max-size-mb", default_value_t = DEFAULT_MAX_BUNDLE_SIZE_MB)]
+    max_size_mb: u64,
+
     /// Optional Bearer authentication token for protected gRPC BPA endpoints
     #[arg(long, env = "DTN_HDY_TOKEN")]
     token: Option<SecretString>,
@@ -216,6 +222,7 @@ struct ForwardService {
     outer_sign_key_file: Option<std::path::PathBuf>,
     outer_security_source: Option<String>,
     raw: bool,
+    max_size_bytes: u64,
 }
 
 impl ForwardService {
@@ -257,6 +264,16 @@ impl BpaService for ForwardService {
         total_len: u64,
         stream: &mut dyn hardy_bpa::stream::Receiver<hardy_bpa::stream::Segment>,
     ) -> hardy_bpa::services::Result<()> {
+        if self.max_size_bytes > 0 && total_len > self.max_size_bytes {
+            eprintln!(
+                "WARNING: Dropping oversized bundle ({} bytes > {} byte limit).",
+                total_len, self.max_size_bytes
+            );
+            return Err(hardy_bpa::services::Error::PayloadTooLarge {
+                size: total_len,
+                max: self.max_size_bytes,
+            });
+        }
         let data = hardy_bpa::stream::buffer_stream(stream, total_len).await?;
         let inner_parsed = hardy_bpv7::parse::parse(data.clone());
 
@@ -501,6 +518,7 @@ async fn main() -> anyhow::Result<()> {
         outer_sign_key_file: args.sign_key_file,
         outer_security_source: args.security_source,
         raw: args.raw,
+        max_size_bytes: args.max_size_mb.saturating_mul(1024 * 1024),
     });
 
     let service_id = if let Ok(num) = args.service.parse::<u32>() {
@@ -654,6 +672,7 @@ mod tests {
             outer_sign_key_file: None,
             outer_security_source: None,
             raw: false,
+            max_size_bytes: DEFAULT_MAX_BUNDLE_SIZE_MB * 1024 * 1024,
         }
     }
 
@@ -708,5 +727,55 @@ mod tests {
         assert!(String::from_utf8(buf)?.contains("WARNING: Unsigned bundle received from"));
 
         Ok(())
+    }
+
+    struct TrackingRejectStream {
+        recv_called: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait]
+    impl hardy_bpa::stream::Receiver<hardy_bpa::stream::Segment> for TrackingRejectStream {
+        async fn recv(
+            &mut self,
+        ) -> core::result::Result<hardy_bpa::stream::Segment, hardy_bpa::stream::RecvError>
+        {
+            self.recv_called
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            Err(hardy_bpa::stream::RecvError)
+        }
+    }
+
+    #[tokio::test]
+    async fn on_deliver_rejects_oversized_bundle_before_buffering_stream() {
+        let target: Eid = "dtn://relay/bibe".parse().unwrap();
+        let sender: Eid = "dtn://node2/".parse().unwrap();
+        let svc = make_forward_service(VerifyPolicy::Ignore, false, target, sender);
+        let recv_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut stream = TrackingRejectStream {
+            recv_called: recv_called.clone(),
+        };
+        let bundle_id = hardy_bpv7::bundle::Id {
+            source: "dtn://node1/sender".parse().unwrap(),
+            timestamp: CreationTimestamp::now(),
+            fragment_info: None,
+        };
+
+        let res = svc
+            .on_deliver(
+                &bundle_id,
+                time::OffsetDateTime::now_utc(),
+                128 * 1024 * 1024,
+                &mut stream,
+            )
+            .await;
+
+        assert!(
+            matches!(res, Err(hardy_bpa::services::Error::PayloadTooLarge { .. })),
+            "expected PayloadTooLarge, got {res:?}"
+        );
+        assert!(
+            !recv_called.load(std::sync::atomic::Ordering::SeqCst),
+            "buffer_stream must not pull segments when total_len exceeds limit"
+        );
     }
 }

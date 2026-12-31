@@ -15,6 +15,7 @@ use tokio::sync::OnceCell;
 
 const MAX_TRACKED_PINGS: usize = 10_000;
 const MAX_PATH_HOPS_PER_PING: usize = 64;
+const DEFAULT_MAX_BUNDLE_SIZE_MB: u64 = 16;
 
 /// A Bundle Protocol 7 Ping Utility for Delay Tolerant Networking interacting with Hardy.
 /// Registers as a service on a local Hardy BPA instance via gRPC, sends ping
@@ -120,6 +121,10 @@ struct Args {
     #[arg(long = "security-source")]
     security_source: Option<String>,
 
+    /// Maximum accepted reply bundle size in MiB before buffering (default = 16, 0 = unlimited)
+    #[arg(long = "max-size-mb", default_value_t = DEFAULT_MAX_BUNDLE_SIZE_MB)]
+    max_size_mb: u64,
+
     /// Optional Bearer authentication token for protected gRPC BPA endpoints
     #[arg(long, env = "DTN_HDY_TOKEN")]
     token: Option<SecretString>,
@@ -163,6 +168,7 @@ struct PingApp {
     semaphore: Arc<tokio::sync::Semaphore>,
     keystore: KeyStore,
     policy: VerifyPolicy,
+    max_size_bytes: u64,
 }
 
 impl PingApp {
@@ -258,6 +264,16 @@ impl BpaService for PingApp {
         total_len: u64,
         stream: &mut dyn hardy_bpa::stream::Receiver<hardy_bpa::stream::Segment>,
     ) -> hardy_bpa::services::Result<()> {
+        if self.max_size_bytes > 0 && total_len > self.max_size_bytes {
+            eprintln!(
+                "WARNING: Dropping oversized ping reply ({} bytes > {} byte limit).",
+                total_len, self.max_size_bytes
+            );
+            return Err(hardy_bpa::services::Error::PayloadTooLarge {
+                size: total_len,
+                max: self.max_size_bytes,
+            });
+        }
         let receive_time = std::time::Instant::now();
         let data = hardy_bpa::stream::buffer_stream(stream, total_len).await?;
 
@@ -690,6 +706,7 @@ async fn main() -> anyhow::Result<()> {
         semaphore: semaphore.clone(),
         keystore,
         policy,
+        max_size_bytes: args.max_size_mb.saturating_mul(1024 * 1024),
     });
 
     // Register service (Hardy gRPC server requires a service_id)
@@ -1141,6 +1158,7 @@ mod tests {
             semaphore: Arc::new(tokio::sync::Semaphore::new(0)),
             keystore: KeyStore::empty(),
             policy,
+            max_size_bytes: DEFAULT_MAX_BUNDLE_SIZE_MB * 1024 * 1024,
         }
     }
 
@@ -1213,5 +1231,54 @@ mod tests {
         assert!(!dbg.contains("ping-secret-sign"));
         assert!(!dbg.contains("ping-secret-verify"));
         assert!(dbg.contains("REDACTED"));
+    }
+
+    struct TrackingRejectStream {
+        recv_called: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait]
+    impl hardy_bpa::stream::Receiver<hardy_bpa::stream::Segment> for TrackingRejectStream {
+        async fn recv(
+            &mut self,
+        ) -> core::result::Result<hardy_bpa::stream::Segment, hardy_bpa::stream::RecvError>
+        {
+            self.recv_called
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            Err(hardy_bpa::stream::RecvError)
+        }
+    }
+
+    #[tokio::test]
+    async fn on_deliver_rejects_oversized_bundle_before_buffering_stream() {
+        let dest: Eid = "dtn://node2/echo".parse().unwrap();
+        let app = make_ping_app(VerifyPolicy::Ignore, false, dest);
+        let recv_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut stream = TrackingRejectStream {
+            recv_called: recv_called.clone(),
+        };
+        let bundle_id = hardy_bpv7::bundle::Id {
+            source: "dtn://node2/echo".parse().unwrap(),
+            timestamp: CreationTimestamp::now(),
+            fragment_info: None,
+        };
+
+        let res = app
+            .on_deliver(
+                &bundle_id,
+                time::OffsetDateTime::now_utc(),
+                128 * 1024 * 1024,
+                &mut stream,
+            )
+            .await;
+
+        assert!(
+            matches!(res, Err(hardy_bpa::services::Error::PayloadTooLarge { .. })),
+            "expected PayloadTooLarge, got {res:?}"
+        );
+        assert!(
+            !recv_called.load(std::sync::atomic::Ordering::SeqCst),
+            "buffer_stream must not pull segments when total_len exceeds limit"
+        );
     }
 }

@@ -14,6 +14,8 @@ use std::sync::Arc;
 use tokio::io::AsyncBufReadExt;
 use tokio::sync::OnceCell;
 
+const MAX_STATS_REQUEST_BYTES: u64 = 64 * 1024;
+
 /// hdy-stats: Statistics utility for Hardy BPA BPv7 instances.
 #[derive(Parser, Debug)]
 #[command(author, version, about = "DTN statistics collector and responder for Hardy BPA", long_about = None)]
@@ -287,6 +289,16 @@ impl BpaService for StatsApp {
         total_len: u64,
         stream: &mut dyn hardy_bpa::stream::Receiver<hardy_bpa::stream::Segment>,
     ) -> hardy_bpa::services::Result<()> {
+        if total_len > MAX_STATS_REQUEST_BYTES {
+            eprintln!(
+                "WARNING: Dropping oversized stats request ({} bytes > {} byte limit).",
+                total_len, MAX_STATS_REQUEST_BYTES
+            );
+            return Err(hardy_bpa::services::Error::PayloadTooLarge {
+                size: total_len,
+                max: MAX_STATS_REQUEST_BYTES,
+            });
+        }
         let data = hardy_bpa::stream::buffer_stream(stream, total_len).await?;
         if self.verbose {
             eprintln!("Received stats query bundle (len: {})", data.len());
@@ -786,5 +798,61 @@ mod tests {
         assert!(validate_journald_unit("--exec=evil").is_err());
         assert!(validate_journald_unit("").is_err());
         assert!(validate_journald_unit("hardy;id").is_err());
+    }
+
+    struct TrackingRejectStream {
+        recv_called: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait]
+    impl hardy_bpa::stream::Receiver<hardy_bpa::stream::Segment> for TrackingRejectStream {
+        async fn recv(
+            &mut self,
+        ) -> core::result::Result<hardy_bpa::stream::Segment, hardy_bpa::stream::RecvError>
+        {
+            self.recv_called
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            Err(hardy_bpa::stream::RecvError)
+        }
+    }
+
+    #[tokio::test]
+    async fn on_deliver_rejects_oversized_bundle_before_buffering_stream() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = Arc::new(Db::new(temp.path().join("stats.db")).unwrap());
+        let app = StatsApp {
+            db,
+            sink: OnceCell::new(),
+            endpoint: OnceCell::new(),
+            verbose: false,
+            allow_third_party_report_to: false,
+        };
+        let recv_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut stream = TrackingRejectStream {
+            recv_called: recv_called.clone(),
+        };
+        let bundle_id = hardy_bpv7::bundle::Id {
+            source: "dtn://node1/client".parse().unwrap(),
+            timestamp: CreationTimestamp::now(),
+            fragment_info: None,
+        };
+
+        let res = app
+            .on_deliver(
+                &bundle_id,
+                time::OffsetDateTime::now_utc(),
+                128 * 1024 * 1024,
+                &mut stream,
+            )
+            .await;
+
+        assert!(
+            matches!(res, Err(hardy_bpa::services::Error::PayloadTooLarge { .. })),
+            "expected PayloadTooLarge, got {res:?}"
+        );
+        assert!(
+            !recv_called.load(std::sync::atomic::Ordering::SeqCst),
+            "buffer_stream must not pull segments when total_len exceeds limit"
+        );
     }
 }

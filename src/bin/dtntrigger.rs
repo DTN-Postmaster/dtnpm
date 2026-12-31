@@ -10,6 +10,8 @@ use std::sync::Arc;
 use tempfile::NamedTempFile;
 use tokio::sync::OnceCell;
 
+const DEFAULT_MAX_BUNDLE_SIZE_MB: u64 = 16;
+
 /// A Bundle Protocol 7 Incoming Trigger Utility for Delay Tolerant Networking interacting with Hardy
 #[derive(Parser, Debug)]
 #[command(author, version, about = "Incoming trigger utility for Hardy BPA", long_about = None)]
@@ -56,6 +58,10 @@ struct Args {
     #[arg(long = "verify-policy", default_value = "strict")]
     verify_policy: VerifyPolicy,
 
+    /// Maximum accepted bundle size in MiB before buffering (default = 16, 0 = unlimited)
+    #[arg(long = "max-size-mb", default_value_t = DEFAULT_MAX_BUNDLE_SIZE_MB)]
+    max_size_mb: u64,
+
     /// Optional Bearer authentication token for protected gRPC BPA endpoints
     #[arg(long, env = "DTN_HDY_TOKEN")]
     token: Option<SecretString>,
@@ -80,6 +86,7 @@ struct TriggerApp {
     command: String,
     keystore: KeyStore,
     policy: VerifyPolicy,
+    max_size_bytes: u64,
     shutting_down: std::sync::atomic::AtomicBool,
     exec_semaphore: Arc<tokio::sync::Semaphore>,
 }
@@ -99,6 +106,47 @@ impl TriggerApp {
             self.verbose,
             err_out,
         )
+    }
+
+    fn dispatch_trigger_command<F>(
+        &self,
+        payload: &[u8],
+        source: &Eid,
+        trigger_env: TriggerEnv,
+        write_fn: F,
+    ) where
+        F: FnOnce(&[u8], bool) -> anyhow::Result<NamedTempFile>,
+    {
+        let verbose = self.verbose;
+        let command_str = self.command.clone();
+        let source_str = source.to_string();
+
+        // Acquire concurrency permit BEFORE creating any temporary file in /tmp.
+        let Ok(permit) = self.exec_semaphore.clone().try_acquire_owned() else {
+            eprintln!(
+                "[!] Dropping trigger command execution for {}: concurrency limit reached",
+                source
+            );
+            return;
+        };
+
+        // Write temporary file
+        let data_file = match write_fn(payload, verbose) {
+            Ok(df) => df,
+            Err(e) => {
+                eprintln!("[!] Error creating temporary file: {}", e);
+                return;
+            }
+        };
+
+        tokio::spawn(async move {
+            let _permit = permit;
+            if let Err(e) =
+                execute_cmd(&command_str, data_file, &source_str, &trigger_env, verbose).await
+            {
+                eprintln!("[!] Error executing command: {}", e);
+            }
+        });
     }
 }
 
@@ -318,6 +366,16 @@ impl BpaService for TriggerApp {
         total_len: u64,
         stream: &mut dyn hardy_bpa::stream::Receiver<hardy_bpa::stream::Segment>,
     ) -> hardy_bpa::services::Result<()> {
+        if self.max_size_bytes > 0 && total_len > self.max_size_bytes {
+            eprintln!(
+                "WARNING: Dropping oversized bundle ({} bytes > {} byte limit).",
+                total_len, self.max_size_bytes
+            );
+            return Err(hardy_bpa::services::Error::PayloadTooLarge {
+                size: total_len,
+                max: self.max_size_bytes,
+            });
+        }
         let data = hardy_bpa::stream::buffer_stream(stream, total_len).await?;
         let (source, payload, trigger_env) = match hardy_bpv7::parse::parse(data.clone()) {
             Ok(parsed) => {
@@ -376,35 +434,7 @@ impl BpaService for TriggerApp {
             let mut stdout = std::io::stdout().lock();
             let _ = writeln!(stdout, "[{}] {} → {}", now, source, text);
         } else {
-            let verbose = self.verbose;
-            let command_str = self.command.clone();
-            let source_str = source.to_string();
-
-            // Write temporary file
-            let data_file = match write_temp_file(&payload, verbose) {
-                Ok(df) => df,
-                Err(e) => {
-                    eprintln!("[!] Error creating temporary file: {}", e);
-                    return Ok(());
-                }
-            };
-
-            // Run command asynchronously under concurrency bound & timeout
-            let Ok(permit) = self.exec_semaphore.clone().try_acquire_owned() else {
-                eprintln!(
-                    "[!] Dropping trigger command execution for {}: concurrency limit reached",
-                    source
-                );
-                return Ok(());
-            };
-            tokio::spawn(async move {
-                let _permit = permit;
-                if let Err(e) =
-                    execute_cmd(&command_str, data_file, &source_str, &trigger_env, verbose).await
-                {
-                    eprintln!("[!] Error executing command: {}", e);
-                }
-            });
+            self.dispatch_trigger_command(&payload, &source, trigger_env, write_temp_file);
         }
         Ok(())
     }
@@ -472,6 +502,7 @@ async fn main() -> anyhow::Result<()> {
         command: args.command,
         keystore,
         policy,
+        max_size_bytes: args.max_size_mb.saturating_mul(1024 * 1024),
         shutting_down: std::sync::atomic::AtomicBool::new(false),
         exec_semaphore: Arc::new(tokio::sync::Semaphore::new(8)),
     });
@@ -739,6 +770,7 @@ mod tests {
             command: "echo".to_string(),
             keystore: KeyStore::empty(),
             policy,
+            max_size_bytes: DEFAULT_MAX_BUNDLE_SIZE_MB * 1024 * 1024,
             shutting_down: std::sync::atomic::AtomicBool::new(false),
             exec_semaphore: Arc::new(tokio::sync::Semaphore::new(8)),
         }
@@ -800,5 +832,77 @@ mod tests {
         assert!(String::from_utf8(buf)?.contains("WARNING: Unsigned bundle received from"));
 
         Ok(())
+    }
+
+    struct TrackingRejectStream {
+        recv_called: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait]
+    impl hardy_bpa::stream::Receiver<hardy_bpa::stream::Segment> for TrackingRejectStream {
+        async fn recv(
+            &mut self,
+        ) -> core::result::Result<hardy_bpa::stream::Segment, hardy_bpa::stream::RecvError>
+        {
+            self.recv_called
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            Err(hardy_bpa::stream::RecvError)
+        }
+    }
+
+    #[tokio::test]
+    async fn on_deliver_rejects_oversized_bundle_before_buffering_stream() {
+        let app = make_trigger_app(VerifyPolicy::Ignore, false);
+        let recv_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut stream = TrackingRejectStream {
+            recv_called: recv_called.clone(),
+        };
+        let bundle_id = hardy_bpv7::bundle::Id {
+            source: "dtn://node1/sender".parse().unwrap(),
+            timestamp: hardy_bpv7::creation_timestamp::CreationTimestamp::now(),
+            fragment_info: None,
+        };
+
+        let res = app
+            .on_deliver(
+                &bundle_id,
+                time::OffsetDateTime::now_utc(),
+                128 * 1024 * 1024,
+                &mut stream,
+            )
+            .await;
+
+        assert!(
+            matches!(res, Err(hardy_bpa::services::Error::PayloadTooLarge { .. })),
+            "expected PayloadTooLarge, got {res:?}"
+        );
+        assert!(
+            !recv_called.load(std::sync::atomic::Ordering::SeqCst),
+            "buffer_stream must not pull segments when total_len exceeds limit"
+        );
+    }
+
+    #[tokio::test]
+    async fn dispatch_acquires_exec_semaphore_before_writing_temp_file() {
+        let mut app = make_trigger_app(VerifyPolicy::Ignore, false);
+        app.exec_semaphore = Arc::new(tokio::sync::Semaphore::new(0));
+        let write_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let write_called_clone = write_called.clone();
+        let source: Eid = "dtn://node1/sender".parse().unwrap();
+
+        app.dispatch_trigger_command(
+            b"payload",
+            &source,
+            TriggerEnv::default(),
+            move |data, verbose| {
+                write_called_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+                write_temp_file(data, verbose)
+            },
+        );
+
+        assert!(
+            !write_called.load(std::sync::atomic::Ordering::SeqCst),
+            "write_temp_file must not be called when exec_semaphore has no permits"
+        );
     }
 }
