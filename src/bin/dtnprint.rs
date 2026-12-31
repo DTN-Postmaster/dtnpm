@@ -1,6 +1,6 @@
 use clap::Parser;
-use dtnpm_core::cli_security::{KeyStore, VerifyPolicy, load_key};
-use dtnpm_core::resolve_grpc_port;
+use dtnpm_core::cli_security::{KeyStore, VerifyPolicy};
+use dtnpm_core::{ExposeSecret, SecretString, resolve_grpc_port};
 use hardy_bpa::async_trait;
 use hardy_bpa::bpa::BpaRegistration;
 use hardy_bpa::services::{Service as BpaService, ServiceSink};
@@ -34,11 +34,11 @@ struct Args {
 
     /// Inline verification key material (string or hex)
     #[arg(long = "verify-key")]
-    verify_key: Option<String>,
+    verify_key: Option<SecretString>,
 
     /// Path to single verification key file
     #[arg(long = "verify-key-file")]
-    verify_key_file: Option<String>,
+    verify_key_file: Option<std::path::PathBuf>,
 
     /// Verification policy for received bundles (strict, warn, or ignore) (default = "warn")
     #[arg(long = "verify-policy", default_value = "warn")]
@@ -46,10 +46,10 @@ struct Args {
 
     /// Optional Bearer authentication token for protected gRPC BPA endpoints
     #[arg(long, env = "DTN_HDY_TOKEN")]
-    token: Option<String>,
+    token: Option<SecretString>,
 
     /// Path to a file containing the Bearer authentication token (0600 recommended)
-    #[arg(long = "token-file", value_name = "FILE")]
+    #[arg(long = "token-file", value_name = "FILE", env = "DTN_HDY_TOKEN_FILE")]
     token_file: Option<std::path::PathBuf>,
 
     /// Optional Unix Domain Socket path for connecting to a protected local BPA
@@ -215,10 +215,14 @@ async fn main() -> anyhow::Result<()> {
         eprintln!("Connecting to Hardy BPA at {}", grpc_addr);
     }
 
-    let mut keystore = KeyStore::load_default_or(args.keystore.as_deref())?;
+    let mut keystore = dtnpm::load_cli_keystore(args.keystore.as_deref())?;
 
     if args.verify_key.is_some() || args.verify_key_file.is_some() {
-        let key_mat = load_key(args.verify_key.as_deref(), args.verify_key_file.as_deref())?;
+        let key_mat = dtnpm::load_cli_key(
+            args.verify_key.as_ref(),
+            args.verify_key_file.as_deref(),
+            "Verification key file",
+        )?;
         keystore.add_key("*", &key_mat.raw);
     }
 
@@ -227,7 +231,7 @@ async fn main() -> anyhow::Result<()> {
     let resolved_token = dtnpm::resolve_bearer_token(args.token, args.token_file.as_deref())?;
     let (remote_bpa, _grpc_guard) = dtnpm_core::create_remote_bpa(
         &grpc_addr,
-        resolved_token.as_deref(),
+        resolved_token.as_ref().map(ExposeSecret::expose_secret),
         args.socket.as_deref(),
     )?;
     let disconnected = Arc::new(tokio::sync::Notify::new());

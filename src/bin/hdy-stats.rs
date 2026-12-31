@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use clap::Parser;
-use dtnpm_core::resolve_grpc_port;
+use dtnpm_core::{ExposeSecret, SecretString, resolve_grpc_port};
 use hardy_bpa::async_trait;
 use hardy_bpa::bpa::BpaRegistration;
 use hardy_bpa::services::{Service as BpaService, ServiceSink, StatusNotify};
@@ -64,10 +64,10 @@ struct Args {
 
     /// Optional Bearer authentication token for protected gRPC BPA endpoints
     #[arg(long, env = "DTN_HDY_TOKEN")]
-    token: Option<String>,
+    token: Option<SecretString>,
 
     /// Path to a file containing the Bearer authentication token (0600 recommended)
-    #[arg(long = "token-file", value_name = "FILE")]
+    #[arg(long = "token-file", value_name = "FILE", env = "DTN_HDY_TOKEN_FILE")]
     token_file: Option<PathBuf>,
 
     /// Optional Unix Domain Socket path for connecting to a protected local BPA
@@ -675,7 +675,7 @@ async fn main() -> Result<()> {
         dtnpm::resolve_bearer_token(args.token.clone(), args.token_file.as_deref())?;
     let (remote_bpa, _grpc_guard) = dtnpm_core::create_remote_bpa(
         &grpc_addr,
-        resolved_token.as_deref(),
+        resolved_token.as_ref().map(ExposeSecret::expose_secret),
         args.socket.as_deref(),
     )?;
     let app = Arc::new(StatsApp {

@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow};
 
-use dtnpm_core::InternalStorage;
 use dtnpm_core::config::HamConfig;
+use dtnpm_core::{ExposeSecret, InternalStorage, SecretString};
 
 /// Authentication choice collected during the configuration wizard.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -496,8 +496,11 @@ pub fn run_wizard<R: BufRead, W: Write>(
                 writer.flush()?;
                 let mut pw_line = String::new();
                 let _ = reader.read_line(&mut pw_line)?;
-                let admin_pw = pw_line.trim_end_matches(&['\r', '\n'][..]);
-                if !admin_pw.is_empty() {
+                while pw_line.ends_with('\n') || pw_line.ends_with('\r') {
+                    pw_line.pop();
+                }
+                let admin_pw = SecretString::from(pw_line);
+                if !admin_pw.expose_secret().is_empty() {
                     std::fs::create_dir_all(&data_dir).with_context(|| {
                         format!("Failed to create storage directory {}", data_dir.display())
                     })?;
@@ -505,7 +508,7 @@ pub fn run_wizard<R: BufRead, W: Write>(
                         &data_dir,
                         HamConfig::default().application.quota.max_storage,
                     )?;
-                    storage.upsert_iam_user(&admin_user, admin_pw, "Admin")?;
+                    storage.upsert_iam_user(&admin_user, admin_pw.expose_secret(), "Admin")?;
                     writeln!(
                         writer,
                         "   ✓ Created local Admin user '{admin_user}' in SQLite database."

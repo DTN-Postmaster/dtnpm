@@ -929,6 +929,20 @@ impl HamServer {
         } else {
             let data_dir = config.storage.effective_data_dir();
             let keystore_path = data_dir.join("keystore.toml");
+            if std::fs::symlink_metadata(&keystore_path).is_ok() {
+                dtnpm_core::secure_fs::open_regular_nofollow(&keystore_path).with_context(
+                    || {
+                        format!(
+                            "Refusing to load non-regular or symlinked keystore '{}'",
+                            keystore_path.display()
+                        )
+                    },
+                )?;
+                dtnpm_core::secure_fs::warn_if_permissive_mode(
+                    &keystore_path,
+                    "Station keystore file",
+                );
+            }
             Arc::new(DirectionalKeyStore::load_or_init(&keystore_path)?)
         };
 
@@ -1454,7 +1468,7 @@ fn backup_file_restricted(src: &std::path::Path, dst: &std::path::Path) -> anyho
     #[cfg(unix)]
     {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let mut src_file = std::fs::File::open(src)
+        let mut src_file = dtnpm_core::secure_fs::open_regular_nofollow(src)
             .with_context(|| format!("Failed to open {} for backup", src.display()))?;
         let mut dst_file = std::fs::OpenOptions::new()
             .write(true)

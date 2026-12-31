@@ -13,7 +13,7 @@ use dtnpm_core::atlas::{
 use dtnpm_core::duration::{format_duration, parse_duration};
 use dtnpm_core::heard_store::now_unix_ms;
 use dtnpm_core::mesh_blocks::{apply_routing_extensions, attach_empty_treb};
-use dtnpm_core::{normalize_eid, resolve_grpc_port};
+use dtnpm_core::{ExposeSecret, SecretString, normalize_eid, resolve_grpc_port};
 use hardy_bpa::async_trait;
 use hardy_bpa::bpa::BpaRegistration;
 use hardy_bpa::services::{Application, ApplicationSink, StatusNotify};
@@ -74,7 +74,7 @@ struct Args {
 
     /// Optional Bearer authentication token for protected gRPC BPA endpoints
     #[clap(long, env = "DTN_HDY_TOKEN")]
-    token: Option<String>,
+    token: Option<SecretString>,
 
     /// Path to a file containing the Bearer authentication token
     #[clap(long = "token-file", value_name = "FILE", env = "DTN_HDY_TOKEN_FILE")]
@@ -90,11 +90,11 @@ struct Args {
 
     /// Inline key material for BPSec BIB bundle signing
     #[clap(long = "sign-key")]
-    sign_key: Option<String>,
+    sign_key: Option<SecretString>,
 
     /// Path to file containing key material for BPSec BIB bundle signing
     #[clap(long = "sign-key-file")]
-    sign_key_file: Option<String>,
+    sign_key_file: Option<std::path::PathBuf>,
 
     /// Security Source EID for BPSec BIB
     #[clap(long = "security-source")]
@@ -455,7 +455,7 @@ async fn main() -> anyhow::Result<()> {
         dtnpm::resolve_bearer_token(args.token.clone(), args.token_file.as_deref())?;
     let (remote_bpa, _grpc_guard) = dtnpm_core::create_remote_bpa(
         &grpc_addr,
-        resolved_token.as_deref(),
+        resolved_token.as_ref().map(ExposeSecret::expose_secret),
         args.socket.as_deref(),
     )?;
 
@@ -530,10 +530,10 @@ async fn main() -> anyhow::Result<()> {
                 .with_payload(payload.into())
                 .build(CreationTimestamp::now())
                 .context("Failed to build Atlas query bundle")?;
-            let (_bundle, wire_bytes) = dtnpm_core::cli_security::maybe_sign_bundle(
+            let (_bundle, wire_bytes) = dtnpm::maybe_sign_cli_bundle(
                 bundle,
                 raw_bytes.into_vec(),
-                args.sign_key.as_deref(),
+                args.sign_key.as_ref(),
                 args.sign_key_file.as_deref(),
                 args.security_source.as_deref(),
                 false,
@@ -635,5 +635,21 @@ mod tests {
             sanitize_text_reply("LINE1\x1b\nLINE2\tOK"),
             "LINE1\nLINE2\tOK"
         );
+    }
+
+    #[test]
+    fn test_args_debug_redacts_token_and_sign_key() {
+        let args = Args::parse_from([
+            "dtnatlas",
+            "--local",
+            "--token",
+            "atlas-secret-token",
+            "--sign-key",
+            "atlas-secret-sign-key",
+        ]);
+        let dbg = format!("{args:?}");
+        assert!(!dbg.contains("atlas-secret-token"));
+        assert!(!dbg.contains("atlas-secret-sign-key"));
+        assert!(dbg.contains("REDACTED"));
     }
 }

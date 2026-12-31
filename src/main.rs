@@ -1,7 +1,7 @@
 //! CLI binary entry point for `dtnpm`.
 
 use clap::{Parser, Subcommand};
-use dtnpm::{HamConfig, InternalStorage, LogBuffer, LogBufferLayer};
+use dtnpm::{ExposeSecret, HamConfig, InternalStorage, LogBuffer, LogBufferLayer, SecretString};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use tracing::info;
@@ -34,10 +34,10 @@ struct Cli {
 
     /// Bearer token for authenticating to a remote gRPC BPA node
     #[arg(long, env = "DTN_HDY_TOKEN")]
-    token: Option<String>,
+    token: Option<SecretString>,
 
     /// Path to a file containing the Bearer token for a remote gRPC BPA node (0600 recommended)
-    #[arg(long, value_name = "FILE")]
+    #[arg(long, value_name = "FILE", env = "DTN_HDY_TOKEN_FILE")]
     token_file: Option<PathBuf>,
 
     /// Unix Domain Socket path for connecting to a protected local gRPC BPA node
@@ -112,7 +112,7 @@ enum UserCommands {
         role: String,
         /// Deprecated: plaintext password on CLI (visible via ps); prefer --password-stdin
         #[arg(long)]
-        password: Option<String>,
+        password: Option<SecretString>,
         /// Read password cleanly from standard input
         #[arg(long = "password-stdin")]
         password_stdin: bool,
@@ -126,7 +126,7 @@ enum UserCommands {
         username: String,
         /// Deprecated: plaintext password on CLI (visible via ps); prefer --password-stdin
         #[arg(long)]
-        password: Option<String>,
+        password: Option<SecretString>,
         /// Read new password cleanly from standard input
         #[arg(long = "password-stdin")]
         password_stdin: bool,
@@ -198,7 +198,7 @@ fn remote_webui_listen_addr(config: &HamConfig) -> std::net::SocketAddr {
 async fn run_remote_webui(
     mut config: HamConfig,
     grpc_url: String,
-    token: Option<String>,
+    token: Option<SecretString>,
     socket: Option<String>,
 ) -> anyhow::Result<()> {
     use dtnpm_core::{
@@ -225,7 +225,7 @@ async fn run_remote_webui(
 
     let grpc_bpa = Arc::new(GrpcBpaClient::with_auth(
         grpc_url,
-        token.as_deref(),
+        token.as_ref().map(ExposeSecret::expose_secret),
         socket.as_deref(),
     ));
     let bpa_reg: Arc<dyn BpaRegistration> = grpc_bpa.clone().as_registration();
@@ -414,27 +414,30 @@ fn open_iam_storage(
 }
 
 fn read_password_arg(
-    explicit: Option<String>,
+    explicit: Option<SecretString>,
     password_stdin: bool,
     prompt: &str,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<SecretString> {
     if password_stdin {
         if explicit.is_some() {
             anyhow::bail!("Cannot specify both --password and --password-stdin");
         }
         let mut line = String::new();
         std::io::stdin().read_line(&mut line)?;
-        let trimmed = line.trim_end_matches(&['\r', '\n'][..]).to_string();
-        if trimmed.is_empty() {
+        while line.ends_with('\n') || line.ends_with('\r') {
+            line.pop();
+        }
+        let secret = SecretString::from(line);
+        if secret.expose_secret().is_empty() {
             anyhow::bail!("Password read from stdin cannot be empty");
         }
-        return Ok(trimmed);
+        return Ok(secret);
     }
     if let Some(pw) = explicit {
         eprintln!(
             "WARNING: --password on the command line is deprecated and visible in process listings; prefer --password-stdin or interactive prompt."
         );
-        if pw.is_empty() {
+        if pw.expose_secret().is_empty() {
             anyhow::bail!("Password cannot be empty");
         }
         return Ok(pw);
@@ -443,11 +446,14 @@ fn read_password_arg(
     std::io::stderr().flush()?;
     let mut line = String::new();
     std::io::stdin().read_line(&mut line)?;
-    let trimmed = line.trim_end_matches(&['\r', '\n'][..]).to_string();
-    if trimmed.is_empty() {
+    while line.ends_with('\n') || line.ends_with('\r') {
+        line.pop();
+    }
+    let secret = SecretString::from(line);
+    if secret.expose_secret().is_empty() {
         anyhow::bail!("Password cannot be empty (use --password-stdin or pipe via stdin)");
     }
-    Ok(trimmed)
+    Ok(secret)
 }
 
 fn handle_user_command(config_path: Option<&Path>, action: UserCommands) -> anyhow::Result<()> {
@@ -465,7 +471,7 @@ fn handle_user_command(config_path: Option<&Path>, action: UserCommands) -> anyh
                 password_stdin,
                 &format!("Password for user '{username}': "),
             )?;
-            let rec = storage.upsert_iam_user(&username, &pw, &role)?;
+            let rec = storage.upsert_iam_user(&username, pw.expose_secret(), &role)?;
             println!("User '{}' saved with role '{}'", rec.username, rec.role);
         }
         UserCommands::Passwd {
@@ -480,7 +486,7 @@ fn handle_user_command(config_path: Option<&Path>, action: UserCommands) -> anyh
                 password_stdin,
                 &format!("New password for user '{username}': "),
             )?;
-            if storage.update_iam_user_password(&username, &pw)? {
+            if storage.update_iam_user_password(&username, pw.expose_secret())? {
                 println!("Password updated for user '{username}'");
             } else {
                 anyhow::bail!("User '{username}' not found");
@@ -510,11 +516,15 @@ fn handle_token_command(config_path: Option<&Path>, action: TokenCommands) -> an
         } => {
             let storage = open_iam_storage(config_path, data_dir.as_deref())?;
             let (raw_secret, rec) = storage.create_iam_api_token(&name, &role)?;
+            let raw_secret = SecretString::from(raw_secret);
             println!(
                 "Created API token id='{}' name='{}' role='{}'",
                 rec.id, rec.name, rec.role
             );
-            println!("Token (save now — never shown again): {raw_secret}");
+            println!(
+                "Token (save now — never shown again): {}",
+                raw_secret.expose_secret()
+            );
         }
         TokenCommands::List { data_dir } => {
             let storage = open_iam_storage(config_path, data_dir.as_deref())?;
@@ -763,6 +773,25 @@ mod cli_config_tests {
             let loaded = HamConfig::load(Some(&broken_link)).unwrap();
             assert_eq!(loaded.callsign.as_deref(), Some("F4TEST"));
         }
+    }
+
+    #[test]
+    fn test_cli_debug_redacts_token_and_password() {
+        let cli = Cli::try_parse_from([
+            "dtnpm",
+            "--token",
+            "top-secret-bearer-token",
+            "user",
+            "add",
+            "f4abc",
+            "--password",
+            "top-secret-password",
+        ])
+        .unwrap();
+        let dbg = format!("{cli:?}");
+        assert!(!dbg.contains("top-secret-bearer-token"));
+        assert!(!dbg.contains("top-secret-password"));
+        assert!(dbg.contains("REDACTED"));
     }
 }
 

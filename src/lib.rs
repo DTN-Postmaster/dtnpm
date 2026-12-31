@@ -5,9 +5,10 @@
 //! into cohesive deployment profiles (`desktop`, `amsat`, `node-headless`, `webui-remote`, `minimal`).
 
 pub use dtnpm_core::{
-    BpaClient, GrpcBpaClient, LocalBpaClient, MockBpa, NoopSenderCla, ServiceTracker, basket,
-    bundle_inspector, cla_manager, cli_security, config, coordinator, internal_storage, log_buffer,
-    normalize_eid, pacing, resolve_grpc_port, routing, security,
+    BpaClient, ExposeSecret, GrpcBpaClient, LocalBpaClient, MockBpa, NoopSenderCla, SecretBox,
+    SecretString, ServiceTracker, basket, bounded, bundle_inspector, cla_manager, cli_security,
+    config, coordinator, internal_storage, log_buffer, normalize_eid, pacing, resolve_grpc_port,
+    routing, secure_fs, security,
 };
 
 pub use config::HamConfig;
@@ -50,27 +51,124 @@ pub use server::HamServer;
 pub mod wizard;
 pub use wizard::{run_interactive_wizard, run_wizard};
 
-/// Resolves an optional gRPC/WebUI bearer token from an explicit CLI/env value or `--token-file`.
+/// Default maximum size (in bytes) permitted when validating CLI key or keystore files.
+pub const MAX_CLI_SECRET_FILE_BYTES: u64 = 64 * 1024;
+
+/// Resolves an optional gRPC/WebUI bearer token from `--token-file` or an inline CLI/env value.
+///
+/// Delegates to [`dtnpm_core::secure_fs::resolve_cli_token`] with
+/// [`dtnpm_core::secure_fs::DEFAULT_MAX_TOKEN_FILE_BYTES`], preferring `--token-file`,
+/// rejecting symlinks, FIFOs, oversized, and empty files, warning on overly permissive Unix
+/// modes (`mode & 0o077 != 0`), and returning a [`SecretString`] that redacts `Debug` output
+/// and zeroizes memory on drop.
 pub fn resolve_bearer_token(
-    token: Option<String>,
+    token: Option<SecretString>,
     token_file: Option<&std::path::Path>,
-) -> anyhow::Result<Option<String>> {
-    if let Some(t) = token {
-        let trimmed = t.trim().to_string();
-        if !trimmed.is_empty() {
-            return Ok(Some(trimmed));
-        }
+) -> anyhow::Result<Option<SecretString>> {
+    dtnpm_core::secure_fs::resolve_cli_token(
+        token,
+        token_file,
+        dtnpm_core::secure_fs::DEFAULT_MAX_TOKEN_FILE_BYTES,
+    )
+}
+
+/// Validates a sensitive CLI file (keystore or signing/verification key) without following
+/// symlinks or blocking on FIFOs, warns if Unix file permissions are overly permissive, and
+/// enforces an upper bound on file size.
+pub fn validate_secret_file(
+    path: &std::path::Path,
+    label: &str,
+    max_bytes: u64,
+) -> anyhow::Result<()> {
+    let file = dtnpm_core::secure_fs::open_regular_nofollow(path)
+        .map_err(|e| anyhow::anyhow!("Failed to open {label} '{}': {e}", path.display()))?;
+    dtnpm_core::secure_fs::warn_if_permissive_mode(path, label);
+    let meta = file.metadata().map_err(|e| {
+        anyhow::anyhow!(
+            "Failed to inspect metadata for {label} '{}': {e}",
+            path.display()
+        )
+    })?;
+    if meta.len() > max_bytes {
+        anyhow::bail!(
+            "{label} '{}' exceeds maximum allowed size of {max_bytes} bytes",
+            path.display()
+        );
     }
-    if let Some(path) = token_file {
-        let content = std::fs::read_to_string(path)
-            .map_err(|e| anyhow::anyhow!("Failed to read token file '{}': {e}", path.display()))?;
-        let trimmed = content.trim().to_string();
-        if trimmed.is_empty() {
-            anyhow::bail!("Token file '{}' is empty", path.display());
+    Ok(())
+}
+
+/// Loads a CLI BPSec [`KeyStore`](crate::cli_security::KeyStore) from `path_opt` or the default
+/// `~/.config/dtn/keystore.toml` location, validating regular-file / no-symlink invariants and
+/// warning on overly permissive Unix file permissions.
+pub fn load_cli_keystore(
+    path_opt: Option<&std::path::Path>,
+) -> anyhow::Result<crate::cli_security::KeyStore> {
+    if let Some(path) = path_opt {
+        validate_secret_file(path, "Keystore file", MAX_CLI_SECRET_FILE_BYTES)?;
+        crate::cli_security::KeyStore::load_file(path)
+    } else if let Some(default_path) = crate::cli_security::default_keystore_path() {
+        if std::fs::symlink_metadata(&default_path).is_ok() {
+            validate_secret_file(&default_path, "Keystore file", MAX_CLI_SECRET_FILE_BYTES)?;
+            crate::cli_security::KeyStore::load_file(&default_path)
+        } else {
+            Ok(crate::cli_security::KeyStore::empty())
         }
-        return Ok(Some(trimmed));
+    } else {
+        Ok(crate::cli_security::KeyStore::empty())
     }
-    Ok(None)
+}
+
+/// Loads BPSec key material from an inline [`SecretString`] or a validated key file path.
+pub fn load_cli_key(
+    key: Option<&SecretString>,
+    key_file: Option<&std::path::Path>,
+    label: &str,
+) -> anyhow::Result<crate::cli_security::KeyMaterial> {
+    let file_str = if let Some(path) = key_file {
+        validate_secret_file(path, label, MAX_CLI_SECRET_FILE_BYTES)?;
+        let s = path.to_str().ok_or_else(|| {
+            anyhow::anyhow!("{label} path '{}' is not valid UTF-8", path.display())
+        })?;
+        Some(s)
+    } else {
+        if key.is_some() {
+            tracing::warn!(
+                "{label} supplied inline on the command line; prefer a 0600 key file to avoid exposing key material in process listings"
+            );
+        }
+        None
+    };
+    crate::cli_security::load_key(key.map(ExposeSecret::expose_secret), file_str)
+}
+
+/// Signs a bundle if inline or file-based BPSec key material is supplied.
+pub fn maybe_sign_cli_bundle(
+    bundle: hardy_bpv7::bundle::Bundle,
+    binbundle: Vec<u8>,
+    sign_key: Option<&SecretString>,
+    sign_key_file: Option<&std::path::Path>,
+    security_source: Option<&str>,
+    verbose: bool,
+) -> anyhow::Result<(hardy_bpv7::bundle::Bundle, Vec<u8>)> {
+    if sign_key.is_some() || sign_key_file.is_some() {
+        let key_mat = load_cli_key(sign_key, sign_key_file, "Signing key file")?;
+        let sec_source = if let Some(sec_str) = security_source {
+            Some(
+                crate::normalize_eid(sec_str)
+                    .parse::<hardy_bpv7::eid::Eid>()
+                    .map_err(|e| anyhow::anyhow!("Invalid security source EID: {e}"))?,
+            )
+        } else {
+            None
+        };
+        if verbose {
+            eprintln!("Signing bundle with HMAC-SHA256...");
+        }
+        crate::cli_security::sign_bundle(&binbundle, &key_mat, sec_source)
+    } else {
+        Ok((bundle, binbundle))
+    }
 }
 
 /// Outcome of applying a CLI [`VerifyPolicy`](crate::cli_security::VerifyPolicy) to an incoming bundle.
@@ -190,7 +288,10 @@ pub fn verify_cli_bundle(
 
 #[cfg(test)]
 mod tests {
-    use super::{CliVerifyOutcome, resolve_bearer_token, verify_cli_bundle_with_writer};
+    use super::{
+        CliVerifyOutcome, ExposeSecret, MAX_CLI_SECRET_FILE_BYTES, SecretString,
+        resolve_bearer_token, validate_secret_file, verify_cli_bundle_with_writer,
+    };
     use crate::cli_security::{KeyStore, VerifyPolicy, load_key, sign_bundle};
     use hardy_bpv7::builder::Builder;
     use hardy_bpv7::creation_timestamp::CreationTimestamp;
@@ -228,21 +329,72 @@ mod tests {
     }
 
     #[test]
-    fn test_resolve_bearer_token_prefers_inline_else_reads_file() {
+    fn test_resolve_bearer_token_prefers_file_and_hardens_secret_io() {
         let dir = tempfile::tempdir().unwrap();
         let tok_path = dir.path().join("token");
         std::fs::write(&tok_path, "  secret-file-token\n").unwrap();
 
-        let from_file = resolve_bearer_token(None, Some(&tok_path)).unwrap();
-        assert_eq!(from_file.as_deref(), Some("secret-file-token"));
+        let from_file = resolve_bearer_token(None, Some(&tok_path))
+            .unwrap()
+            .expect("file token");
+        assert_eq!(from_file.expose_secret(), "secret-file-token");
+        let dbg = format!("{from_file:?}");
+        assert!(!dbg.contains("secret-file-token"));
+        assert!(dbg.contains("REDACTED"));
 
-        let inline_wins =
-            resolve_bearer_token(Some("inline-tok".to_string()), Some(&tok_path)).unwrap();
-        assert_eq!(inline_wins.as_deref(), Some("inline-tok"));
+        // --token-file takes precedence over inline --token per ADR 0007
+        let file_wins =
+            resolve_bearer_token(Some(SecretString::from("inline-tok")), Some(&tok_path))
+                .unwrap()
+                .expect("token from file");
+        assert_eq!(file_wins.expose_secret(), "secret-file-token");
 
+        // Inline token works when no --token-file is supplied
+        let inline_only = resolve_bearer_token(Some(SecretString::from("  inline-tok \n")), None)
+            .unwrap()
+            .expect("inline token");
+        assert_eq!(inline_only.expose_secret(), "inline-tok");
+
+        // Empty/whitespace token file is rejected
         let empty_path = dir.path().join("empty");
         std::fs::write(&empty_path, "   \n").unwrap();
         assert!(resolve_bearer_token(None, Some(&empty_path)).is_err());
+
+        // Oversized token file (> DEFAULT_MAX_TOKEN_FILE_BYTES) is rejected
+        let oversized_path = dir.path().join("oversized");
+        let oversized_len =
+            usize::try_from(dtnpm_core::secure_fs::DEFAULT_MAX_TOKEN_FILE_BYTES + 1).unwrap();
+        std::fs::write(&oversized_path, "x".repeat(oversized_len)).unwrap();
+        assert!(resolve_bearer_token(None, Some(&oversized_path)).is_err());
+
+        // Symlinked token file is rejected on Unix
+        #[cfg(unix)]
+        {
+            let link_path = dir.path().join("token-link");
+            std::os::unix::fs::symlink(&tok_path, &link_path).unwrap();
+            assert!(resolve_bearer_token(None, Some(&link_path)).is_err());
+        }
+    }
+
+    #[test]
+    fn test_validate_secret_file_rejects_dir_oversized_and_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(validate_secret_file(dir.path(), "Key file", MAX_CLI_SECRET_FILE_BYTES).is_err());
+
+        let valid = dir.path().join("valid.key");
+        std::fs::write(&valid, b"deadbeef").unwrap();
+        assert!(validate_secret_file(&valid, "Key file", 64).is_ok());
+
+        let big = dir.path().join("big.key");
+        std::fs::write(&big, vec![b'k'; 65]).unwrap();
+        assert!(validate_secret_file(&big, "Key file", 64).is_err());
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.key");
+            std::os::unix::fs::symlink(&valid, &link).unwrap();
+            assert!(validate_secret_file(&link, "Key file", 64).is_err());
+        }
     }
 
     #[test]

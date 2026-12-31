@@ -1,8 +1,8 @@
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use clap::Parser;
-use dtnpm_core::cli_security::{KeyStore, VerifyPolicy, load_key};
-use dtnpm_core::{NoopSenderCla, normalize_eid, resolve_grpc_port};
+use dtnpm_core::cli_security::{KeyStore, VerifyPolicy};
+use dtnpm_core::{ExposeSecret, NoopSenderCla, SecretString, normalize_eid, resolve_grpc_port};
 use hardy_bpa::async_trait;
 use hardy_bpa::bpa::BpaRegistration;
 use hardy_bpa::services::{Service as BpaService, ServiceSink};
@@ -36,11 +36,11 @@ struct Args {
 
     /// Inline verification key (string or hex)
     #[arg(long)]
-    verify_key: Option<String>,
+    verify_key: Option<SecretString>,
 
     /// Path to file containing verification key material
     #[arg(long)]
-    verify_key_file: Option<String>,
+    verify_key_file: Option<std::path::PathBuf>,
 
     /// Verification policy for inner bundle signature (strict, warn, ignore)
     #[arg(long = "verify-policy", value_enum, default_value_t = VerifyPolicy::Warn)]
@@ -48,11 +48,11 @@ struct Args {
 
     /// Inline key material for signing the re-injected inner bundle (string or hex)
     #[arg(long = "sign-key")]
-    sign_key: Option<String>,
+    sign_key: Option<SecretString>,
 
     /// Path to file containing key material for signing the re-injected inner bundle
     #[arg(long = "sign-key-file")]
-    sign_key_file: Option<String>,
+    sign_key_file: Option<std::path::PathBuf>,
 
     /// Security Source EID for the new BPSec signature (defaults to local node EID)
     #[arg(long = "security-source")]
@@ -72,10 +72,10 @@ struct Args {
 
     /// Optional Bearer authentication token for protected gRPC BPA endpoints
     #[arg(long, env = "DTN_HDY_TOKEN")]
-    token: Option<String>,
+    token: Option<SecretString>,
 
     /// Path to a file containing the Bearer authentication token (0600 recommended)
-    #[arg(long = "token-file", value_name = "FILE")]
+    #[arg(long = "token-file", value_name = "FILE", env = "DTN_HDY_TOKEN_FILE")]
     token_file: Option<std::path::PathBuf>,
 
     /// Optional Unix Domain Socket path for connecting to a protected local BPA
@@ -92,8 +92,8 @@ struct BibService {
     keystore: KeyStore,
     policy: VerifyPolicy,
     verbose: bool,
-    sign_key: Option<String>,
-    sign_key_file: Option<String>,
+    sign_key: Option<SecretString>,
+    sign_key_file: Option<std::path::PathBuf>,
     security_source: Option<String>,
 }
 
@@ -357,7 +357,11 @@ impl BpaService for BibService {
             if is_signature_valid {
                 if self.sign_key.is_some() || self.sign_key_file.is_some() {
                     // Specific key provided via CLI
-                    match load_key(self.sign_key.as_deref(), self.sign_key_file.as_deref()) {
+                    match dtnpm::load_cli_key(
+                        self.sign_key.as_ref(),
+                        self.sign_key_file.as_deref(),
+                        "Signing key file",
+                    ) {
                         Ok(k) => key_to_use = Some(k),
                         Err(e) => {
                             eprintln!("ERROR: Failed to load sign-key: {}", e);
@@ -493,7 +497,7 @@ async fn main() -> anyhow::Result<()> {
     let resolved_token = dtnpm::resolve_bearer_token(args.token, args.token_file.as_deref())?;
     let (remote_bpa, _grpc_guard) = dtnpm_core::create_remote_bpa(
         &grpc_addr,
-        resolved_token.as_deref(),
+        resolved_token.as_ref().map(ExposeSecret::expose_secret),
         args.socket.as_deref(),
     )?;
     let sender_cla = Arc::new(NoopSenderCla::default());
@@ -582,11 +586,23 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    let mut keystore = KeyStore::load_default_or(args.keystore.as_deref())?;
+    let mut keystore = dtnpm::load_cli_keystore(args.keystore.as_deref())?;
 
     if args.verify_key.is_some() || args.verify_key_file.is_some() {
-        let key_mat = load_key(args.verify_key.as_deref(), args.verify_key_file.as_deref())?;
+        let key_mat = dtnpm::load_cli_key(
+            args.verify_key.as_ref(),
+            args.verify_key_file.as_deref(),
+            "Verification key file",
+        )?;
         keystore.add_key("*", &key_mat.raw);
+    }
+
+    if let Some(ref sign_key_file) = args.sign_key_file {
+        dtnpm::validate_secret_file(
+            sign_key_file,
+            "Signing key file",
+            dtnpm::MAX_CLI_SECRET_FILE_BYTES,
+        )?;
     }
 
     let service = Arc::new(BibService {
@@ -751,7 +767,7 @@ mod tests {
             .map_err(|e| anyhow::anyhow!("failed to build bundle: {e}"))?;
 
         let secret = "bib-test-secret";
-        let key_mat = load_key(Some(secret), None)?;
+        let key_mat = dtnpm_core::cli_security::load_key(Some(secret), None)?;
         let (_, signed) = dtnpm_core::cli_security::sign_bundle(&unsigned, &key_mat, None)?;
         let mut ks = KeyStore::empty();
         ks.add_key("dtn://node1/*", secret.as_bytes());
