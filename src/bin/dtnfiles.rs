@@ -285,6 +285,45 @@ fn detect_extension(data: &[u8]) -> &'static str {
     "bin"
 }
 
+fn sanitize_bundle_id(bundle_id_str: &str) -> String {
+    use sha2::{Digest, Sha256};
+
+    let digest = Sha256::digest(bundle_id_str.as_bytes());
+    let hash_hex = hex::encode(&digest[..8]);
+
+    let prefix: String = bundle_id_str
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(111)
+        .collect();
+    if prefix.is_empty() {
+        format!("bundle_{hash_hex}")
+    } else {
+        format!("{prefix}_{hash_hex}")
+    }
+}
+
+async fn write_file_secure(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts.open(path).await?;
+    file.write_all(bytes).await?;
+    file.flush().await?;
+    Ok(())
+}
+
 #[async_trait]
 impl BpaService for FilesService {
     async fn on_register(&self, source: &Eid, sink: Box<dyn ServiceSink>) {
@@ -371,22 +410,7 @@ impl BpaService for FilesService {
         }
 
         let ext = detect_extension(&payload);
-        let sanitized_chars: String = bundle_id_str
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .take(128)
-            .collect();
-        let safe_bundle_id = if sanitized_chars.is_empty() {
-            "bundle".to_string()
-        } else {
-            sanitized_chars
-        };
+        let safe_bundle_id = sanitize_bundle_id(&bundle_id_str);
         let filename = format!("{}.{}", safe_bundle_id, ext);
         let dest_path = self.dir.join(filename);
 
@@ -404,7 +428,7 @@ impl BpaService for FilesService {
             eprintln!("Saving payload from {} to {}", source, dest_path.display());
         }
 
-        if let Err(e) = tokio::fs::write(&dest_path, &to_write).await {
+        if let Err(e) = write_file_secure(&dest_path, &to_write).await {
             eprintln!(
                 "ERROR: Failed to write bundle payload to {}: {}",
                 dest_path.display(),
@@ -417,7 +441,7 @@ impl BpaService for FilesService {
                 let meta_filename = format!("{}-metadata.json", safe_bundle_id);
                 let meta_path = self.dir.join(meta_filename);
                 if let Ok(meta_str) = serde_json::to_string_pretty(&meta_val) {
-                    if let Err(e) = tokio::fs::write(&meta_path, meta_str).await {
+                    if let Err(e) = write_file_secure(&meta_path, meta_str.as_bytes()).await {
                         eprintln!(
                             "ERROR: Failed to write bundle metadata to {}: {}",
                             meta_path.display(),
@@ -688,6 +712,150 @@ mod tests {
         );
         assert!(String::from_utf8(buf)?.contains("WARNING: Unsigned bundle received from"));
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_on_deliver_long_eid_no_filename_collision() -> anyhow::Result<()> {
+        use hardy_bpv7::builder::Builder;
+        use hardy_bpv7::creation_timestamp::CreationTimestamp;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir()?;
+        let svc = FilesService {
+            sink: OnceCell::new(),
+            verbose: false,
+            dir: dir.path().to_path_buf(),
+            keystore: KeyStore::empty(),
+            policy: VerifyPolicy::Ignore,
+            metadata: false,
+            max_size_bytes: 100 * 1024 * 1024,
+        };
+
+        let shared_node = "a".repeat(150);
+        let src_a: Eid = format!("dtn://{shared_node}/alpha").parse()?;
+        let src_b: Eid = format!("dtn://{shared_node}/bravo").parse()?;
+        let dest: Eid = "dtn://node2/files".parse()?;
+
+        let (bundle_a, raw_a) = Builder::new(src_a, dest.clone())
+            .with_payload(b"payload-alpha".to_vec().into())
+            .with_lifetime(Duration::from_secs(60))
+            .build(CreationTimestamp::now())
+            .map_err(|e| anyhow::anyhow!("build a: {e}"))?;
+        let (bundle_b, raw_b) = Builder::new(src_b, dest)
+            .with_payload(b"payload-bravo".to_vec().into())
+            .with_lifetime(Duration::from_secs(60))
+            .build(CreationTimestamp::now())
+            .map_err(|e| anyhow::anyhow!("build b: {e}"))?;
+
+        let mut stream_a = bytes::Bytes::from(raw_a.into_vec());
+        svc.on_deliver(
+            &bundle_a.primary.id,
+            time::OffsetDateTime::now_utc(),
+            stream_a.len() as u64,
+            &mut stream_a,
+        )
+        .await?;
+
+        let mut stream_b = bytes::Bytes::from(raw_b.into_vec());
+        svc.on_deliver(
+            &bundle_b.primary.id,
+            time::OffsetDateTime::now_utc(),
+            stream_b.len() as u64,
+            &mut stream_b,
+        )
+        .await?;
+
+        let mut contents: Vec<String> = Vec::new();
+        for entry in std::fs::read_dir(dir.path())? {
+            let entry = entry?;
+            contents.push(std::fs::read_to_string(entry.path())?);
+        }
+        contents.sort();
+        assert_eq!(
+            contents,
+            vec!["payload-alpha".to_string(), "payload-bravo".to_string()],
+            "long EIDs sharing a >128-char prefix must not collide and overwrite each other"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_on_deliver_rejects_symlink_and_sets_0600_mode() -> anyhow::Result<()> {
+        use hardy_bpv7::builder::Builder;
+        use hardy_bpv7::creation_timestamp::CreationTimestamp;
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+
+        let out_dir = tempfile::tempdir()?;
+        let victim_dir = tempfile::tempdir()?;
+        let victim_file = victim_dir.path().join("victim.txt");
+        std::fs::write(&victim_file, b"untouched")?;
+
+        let svc = FilesService {
+            sink: OnceCell::new(),
+            verbose: false,
+            dir: out_dir.path().to_path_buf(),
+            keystore: KeyStore::empty(),
+            policy: VerifyPolicy::Ignore,
+            metadata: true,
+            max_size_bytes: 100 * 1024 * 1024,
+        };
+
+        let src: Eid = "dtn://node1/sender".parse()?;
+        let dest: Eid = "dtn://node2/files".parse()?;
+        let (bundle, raw) = Builder::new(src.clone(), dest.clone())
+            .with_payload(b"attacker-data".to_vec().into())
+            .with_lifetime(Duration::from_secs(60))
+            .build(CreationTimestamp::now())
+            .map_err(|e| anyhow::anyhow!("build: {e}"))?;
+
+        let bundle_id_str = bundle.primary.id.to_key();
+        let target_name = format!("{}.txt", sanitize_bundle_id(&bundle_id_str));
+        let link_path = out_dir.path().join(&target_name);
+        std::os::unix::fs::symlink(&victim_file, &link_path)?;
+
+        let mut stream = bytes::Bytes::from(raw.into_vec());
+        svc.on_deliver(
+            &bundle.primary.id,
+            time::OffsetDateTime::now_utc(),
+            stream.len() as u64,
+            &mut stream,
+        )
+        .await?;
+
+        assert_eq!(
+            std::fs::read(&victim_file)?,
+            b"untouched",
+            "dtnfiles must refuse to follow symlinks on write"
+        );
+
+        // A clean delivery creates regular payload + metadata files with 0600 permissions.
+        let (bundle2, raw2) = Builder::new(src, dest)
+            .with_payload(b"clean-data".to_vec().into())
+            .with_lifetime(Duration::from_secs(60))
+            .build(CreationTimestamp::now())
+            .map_err(|e| anyhow::anyhow!("build2: {e}"))?;
+        let safe_id2 = sanitize_bundle_id(&bundle2.primary.id.to_key());
+        let mut stream2 = bytes::Bytes::from(raw2.into_vec());
+        svc.on_deliver(
+            &bundle2.primary.id,
+            time::OffsetDateTime::now_utc(),
+            stream2.len() as u64,
+            &mut stream2,
+        )
+        .await?;
+
+        let payload_path = out_dir.path().join(format!("{safe_id2}.txt"));
+        let meta_path = out_dir.path().join(format!("{safe_id2}-metadata.json"));
+        let payload_mode = std::fs::symlink_metadata(&payload_path)?
+            .permissions()
+            .mode()
+            & 0o777;
+        let meta_mode = std::fs::symlink_metadata(&meta_path)?.permissions().mode() & 0o777;
+        assert_eq!(payload_mode, 0o600, "payload file must have 0600 mode");
+        assert_eq!(meta_mode, 0o600, "metadata file must have 0600 mode");
         Ok(())
     }
 }

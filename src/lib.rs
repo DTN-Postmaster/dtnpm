@@ -98,35 +98,45 @@ pub fn validate_secret_file(
     Ok(())
 }
 
+fn is_missing_keystore_open_error(err: &anyhow::Error) -> bool {
+    err.to_string().starts_with("Failed to open Keystore file")
+        && err.chain().any(|cause| {
+            cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::NotFound)
+        })
+}
+
 /// Loads a CLI BPSec [`KeyStore`](crate::cli_security::KeyStore) from `path_opt` or the default
-/// `~/.config/dtn/keystore.toml` location, validating regular-file / no-symlink invariants and
-/// warning on overly permissive Unix file permissions.
+/// `~/.config/dtn/keystore.toml` location, delegating atomically to
+/// [`KeyStore::load_file`](crate::cli_security::KeyStore::load_file) (which uses
+/// `open_regular_nofollow` to prevent TOCTOU races, reject symlinks/FIFOs, and enforce size bounds).
 pub fn load_cli_keystore(
     path_opt: Option<&std::path::Path>,
 ) -> anyhow::Result<crate::cli_security::KeyStore> {
     if let Some(path) = path_opt {
-        validate_secret_file(path, "Keystore file", MAX_CLI_SECRET_FILE_BYTES)?;
         crate::cli_security::KeyStore::load_file(path)
     } else if let Some(default_path) = crate::cli_security::default_keystore_path() {
-        if std::fs::symlink_metadata(&default_path).is_ok() {
-            validate_secret_file(&default_path, "Keystore file", MAX_CLI_SECRET_FILE_BYTES)?;
-            crate::cli_security::KeyStore::load_file(&default_path)
-        } else {
-            Ok(crate::cli_security::KeyStore::empty())
+        match crate::cli_security::KeyStore::load_file(&default_path) {
+            Ok(store) => Ok(store),
+            Err(err) if is_missing_keystore_open_error(&err) => {
+                Ok(crate::cli_security::KeyStore::empty())
+            }
+            Err(err) => Err(err),
         }
     } else {
         Ok(crate::cli_security::KeyStore::empty())
     }
 }
 
-/// Loads BPSec key material from an inline [`SecretString`] or a validated key file path.
+/// Loads BPSec key material from an inline [`SecretString`] or a key file path,
+/// delegating atomically to [`crate::cli_security::load_key`] (`open_regular_nofollow`).
 pub fn load_cli_key(
     key: Option<&SecretString>,
     key_file: Option<&std::path::Path>,
     label: &str,
 ) -> anyhow::Result<crate::cli_security::KeyMaterial> {
     let file_str = if let Some(path) = key_file {
-        validate_secret_file(path, label, MAX_CLI_SECRET_FILE_BYTES)?;
         let s = path.to_str().ok_or_else(|| {
             anyhow::anyhow!("{label} path '{}' is not valid UTF-8", path.display())
         })?;
@@ -323,8 +333,9 @@ pub fn verify_cli_bundle(
 #[cfg(test)]
 mod tests {
     use super::{
-        CliVerifyOutcome, ExposeSecret, MAX_CLI_SECRET_FILE_BYTES, SecretString,
-        resolve_bearer_token, validate_secret_file, verify_cli_bundle_with_writer,
+        CliVerifyOutcome, ExposeSecret, MAX_CLI_SECRET_FILE_BYTES, SecretString, load_cli_key,
+        load_cli_keystore, resolve_bearer_token, validate_secret_file,
+        verify_cli_bundle_with_writer,
     };
     use crate::cli_security::{KeyStore, VerifyPolicy, load_key, sign_bundle};
     use hardy_bpv7::builder::Builder;
@@ -428,6 +439,43 @@ mod tests {
             let link = dir.path().join("link.key");
             std::os::unix::fs::symlink(&valid, &link).unwrap();
             assert!(validate_secret_file(&link, "Key file", 64).is_err());
+        }
+    }
+
+    #[test]
+    fn test_load_cli_keystore_and_key_reject_symlinks_and_load_regular_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("station.key");
+        std::fs::write(&key_path, "test-secret-material").unwrap();
+
+        let ks_path = dir.path().join("keystore.toml");
+        std::fs::write(
+            &ks_path,
+            "[[keys]]\neid = \"dtn://alice/*\"\nkey_file = \"station.key\"\n",
+        )
+        .unwrap();
+
+        let loaded_key = load_cli_key(None, Some(&key_path), "Signing key file").unwrap();
+        assert_eq!(loaded_key.raw, b"test-secret-material");
+
+        let loaded_ks = load_cli_keystore(Some(&ks_path)).unwrap();
+        let alice: Eid = "dtn://alice/svc".parse().unwrap();
+        assert!(!loaded_ks.find_keys(&alice).is_empty());
+
+        // Oversized key file (> 64 KiB) is rejected atomically.
+        let oversized_key = dir.path().join("oversized.key");
+        std::fs::write(&oversized_key, vec![b'x'; 64 * 1024 + 1]).unwrap();
+        assert!(load_cli_key(None, Some(&oversized_key), "Signing key file").is_err());
+
+        #[cfg(unix)]
+        {
+            let key_link = dir.path().join("key-link.key");
+            std::os::unix::fs::symlink(&key_path, &key_link).unwrap();
+            assert!(load_cli_key(None, Some(&key_link), "Signing key file").is_err());
+
+            let ks_link = dir.path().join("ks-link.toml");
+            std::os::unix::fs::symlink(&ks_path, &ks_link).unwrap();
+            assert!(load_cli_keystore(Some(&ks_link)).is_err());
         }
     }
 

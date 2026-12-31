@@ -170,6 +170,9 @@ sqlx = { version = "0.9", default-features = false, features = ["postgres", "run
 toml = { version = "0.8", optional = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "registry"], optional = true }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 dtnpm-cla-ltp-kiss = { path = "../dtnpm-cla-ltp-kiss", default-features = false }
 hardy-ltp = { path = "../dtnpm-cla-ltp-kiss/ltp" }
