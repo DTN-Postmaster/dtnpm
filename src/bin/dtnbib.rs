@@ -177,6 +177,45 @@ impl BibService {
         Ok(inner_bundle_bytes)
     }
 
+    fn select_keystore_resign_key(
+        &self,
+        inner_parsed: &hardy_bpv7::parse::Parsed,
+        is_signature_valid: bool,
+    ) -> Option<dtnpm_core::cli_security::KeyMaterial> {
+        if !is_signature_valid {
+            return None;
+        }
+        if !payload_bib_security_source_matches(inner_parsed) {
+            eprintln!(
+                "WARNING: Refusing to re-sign inner bundle from {} with keystore key: payload BIB security_source does not match primary source.",
+                inner_parsed.bundle.primary.id.source
+            );
+            return None;
+        }
+        let matching_keys = self
+            .keystore
+            .find_keys(&inner_parsed.bundle.primary.id.source);
+        if let Some(key) = matching_keys.first() {
+            if let hardy_bpv7::bpsec::key::Type::OctetSequence { key } = &key.key_type {
+                if self.verbose {
+                    eprintln!(
+                        "Found matching key for original sender {} in keystore. Using it to re-sign.",
+                        inner_parsed.bundle.primary.id.source
+                    );
+                }
+                return Some(dtnpm_core::cli_security::KeyMaterial {
+                    raw: key.expose_secret().to_vec(),
+                });
+            }
+        } else if self.verbose {
+            eprintln!(
+                "WARNING: No matching key for original sender {} found in keystore to re-sign inner bundle.",
+                inner_parsed.bundle.primary.id.source
+            );
+        }
+        None
+    }
+
     fn rewrite_eid(&self, eid: &Eid) -> Result<(Eid, bool), anyhow::Error> {
         let eid_str = eid.to_string();
         for (alias, local) in &self.alias_mappings {
@@ -340,7 +379,7 @@ impl BpaService for BibService {
                 rewritten_dest.clone(),
             )
             .with_lifetime(inner_parsed.bundle.primary.lifetime)
-            .with_flags(inner_parsed.bundle.primary.flags)
+            .with_flags(inner_parsed.bundle.primary.flags.clone())
             .with_payload(std::borrow::Cow::Borrowed(inner_payload))
             .build(inner_parsed.bundle.primary.id.timestamp.clone())
             {
@@ -369,28 +408,8 @@ impl BpaService for BibService {
                         }
                     }
                 } else {
-                    // Find key matching original sender in keystore
-                    let matching_keys = self
-                        .keystore
-                        .find_keys(&inner_parsed.bundle.primary.id.source);
-                    if let Some(key) = matching_keys.first() {
-                        if let hardy_bpv7::bpsec::key::Type::OctetSequence { key } = &key.key_type {
-                            key_to_use = Some(dtnpm_core::cli_security::KeyMaterial {
-                                raw: key.expose_secret().to_vec(),
-                            });
-                            if self.verbose {
-                                eprintln!(
-                                    "Found matching key for original sender {} in keystore. Using it to re-sign.",
-                                    inner_parsed.bundle.primary.id.source
-                                );
-                            }
-                        }
-                    } else if self.verbose {
-                        eprintln!(
-                            "WARNING: No matching key for original sender {} found in keystore to re-sign inner bundle.",
-                            inner_parsed.bundle.primary.id.source
-                        );
-                    }
+                    // Find key matching original sender in keystore (only when security_source matches primary.id.source)
+                    key_to_use = self.select_keystore_resign_key(&inner_parsed, is_signature_valid);
                 }
             }
 
@@ -473,6 +492,25 @@ fn is_local_destination(dest: &Eid, local: &Eid) -> bool {
         (Some(dest_node), Some(local_node)) => dest_node == local_node,
         _ => dest == local,
     }
+}
+
+/// Returns `true` iff `parsed` contains at least one BPSec BIB targeting payload block `#1`
+/// and every payload BIB's `security_source` belongs to the same node authority as
+/// `bundle.primary.id.source`.
+fn payload_bib_security_source_matches(parsed: &hardy_bpv7::parse::Parsed) -> bool {
+    let Some(primary_node) = eid_node_id(&parsed.bundle.primary.id.source) else {
+        return false;
+    };
+    let mut has_payload_bib = false;
+    for ops in parsed.bibs.values() {
+        if ops.operations().contains_key(&1) {
+            has_payload_bib = true;
+            if eid_node_id(ops.source()) != Some(primary_node.clone()) {
+                return false;
+            }
+        }
+    }
+    has_payload_bib
 }
 
 #[tokio::main]
@@ -815,6 +853,70 @@ mod tests {
             dtnpm::CliVerifyOutcome::Drop
         );
         assert!(String::from_utf8(buf)?.contains("WARNING: Unsigned bundle received from"));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_select_keystore_resign_key_requires_security_source_concordance() -> anyhow::Result<()>
+    {
+        use hardy_bpv7::creation_timestamp::CreationTimestamp;
+        use std::time::Duration;
+
+        let local: Eid = "dtn://node2/".parse()?;
+        let alice: Eid = "dtn://alice/sender".parse()?;
+        let bob: Eid = "dtn://bob/signer".parse()?;
+        let dest: Eid = "dtn://alias/incoming".parse()?;
+
+        let (_, unsigned) = Builder::new(alice.clone(), dest)
+            .with_payload(b"alias-rewrite-payload".to_vec().into())
+            .with_lifetime(Duration::from_secs(60))
+            .build(CreationTimestamp::now())
+            .map_err(|e| anyhow::anyhow!("failed to build bundle: {e}"))?;
+
+        let alice_secret = "alice-shared-secret";
+        let bob_secret = "bob-shared-secret";
+        let alice_key = dtnpm_core::cli_security::load_key(Some(alice_secret), None)?;
+        let bob_key = dtnpm_core::cli_security::load_key(Some(bob_secret), None)?;
+
+        let (_, valid_alice_signed) =
+            dtnpm_core::cli_security::sign_bundle(&unsigned, &alice_key, Some(alice.clone()))?;
+        let (_, spoofed_bob_signed) =
+            dtnpm_core::cli_security::sign_bundle(&unsigned, &bob_key, Some(bob))?;
+
+        let mut ks = KeyStore::empty();
+        ks.add_key("dtn://alice/*", alice_secret.as_bytes());
+        ks.add_key("dtn://bob/*", bob_secret.as_bytes());
+
+        let svc = make_bib_service(VerifyPolicy::Warn, false, ks, local);
+
+        // Concordant payload BIB (security_source node == primary.id.source node): allowed to re-sign.
+        let valid_parsed = hardy_bpv7::parse::parse(Bytes::from(valid_alice_signed))
+            .map_err(|e| anyhow::anyhow!("parse valid: {e}"))?;
+        let resign_ok = svc.select_keystore_resign_key(&valid_parsed, true);
+        assert_eq!(
+            resign_ok.map(|k| k.raw),
+            Some(alice_secret.as_bytes().to_vec())
+        );
+
+        // Mismatched security_source (bob signing alice's bundle): MUST refuse keystore re-signing
+        // even if caller passed is_signature_valid = true.
+        let spoofed_parsed = hardy_bpv7::parse::parse(Bytes::from(spoofed_bob_signed))
+            .map_err(|e| anyhow::anyhow!("parse spoofed: {e}"))?;
+        assert!(
+            svc.select_keystore_resign_key(&spoofed_parsed, true)
+                .is_none(),
+            "dtnbib must never re-sign with alice's keystore key when security_source != primary.id.source"
+        );
+
+        // Unsigned bundle: MUST refuse keystore re-signing even if caller passed is_signature_valid = true.
+        let unsigned_parsed = hardy_bpv7::parse::parse(Bytes::from(unsigned.into_vec()))
+            .map_err(|e| anyhow::anyhow!("parse unsigned: {e}"))?;
+        assert!(
+            svc.select_keystore_resign_key(&unsigned_parsed, true)
+                .is_none(),
+            "dtnbib must not re-sign when no payload BIB exists"
+        );
 
         Ok(())
     }

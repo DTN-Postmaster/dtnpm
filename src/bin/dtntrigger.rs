@@ -52,8 +52,8 @@ struct Args {
     #[arg(long = "verify-key-file")]
     verify_key_file: Option<std::path::PathBuf>,
 
-    /// Verification policy for received bundles (strict, warn, or ignore) (default = "warn")
-    #[arg(long = "verify-policy", default_value = "warn")]
+    /// Verification policy for received bundles (strict, warn, or ignore) (default = "strict")
+    #[arg(long = "verify-policy", default_value = "strict")]
     verify_policy: VerifyPolicy,
 
     /// Optional Bearer authentication token for protected gRPC BPA endpoints
@@ -751,7 +751,11 @@ mod tests {
         use std::time::Duration;
 
         let args = Args::try_parse_from(["dtntrigger", "-e", "incoming"])?;
-        assert_eq!(args.verify_policy, VerifyPolicy::Warn);
+        assert_eq!(args.verify_policy, VerifyPolicy::Strict);
+
+        let warn_args =
+            Args::try_parse_from(["dtntrigger", "-e", "incoming", "--verify-policy", "warn"])?;
+        assert_eq!(warn_args.verify_policy, VerifyPolicy::Warn);
 
         let source: Eid = "dtn://node1/sender".parse()?;
         let dest: Eid = "dtn://node2/incoming".parse()?;
