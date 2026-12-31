@@ -12,21 +12,89 @@ use hardy_bpv7::eid::{Eid, Service};
 use std::sync::Arc;
 use tokio::sync::OnceCell;
 
-/// Check the nesting depth of a CBOR bundle payload to prevent infinite BIBE loops.
+/// Decodes a standard BIBE-PDU administrative record (`[64443, [tx_id, retx_time, bundle_bytes]]`)
+/// and extracts the encapsulated inner bundle bytes.
+fn parse_bibe_pdu(payload_data: &[u8]) -> Result<Vec<u8>, hardy_cbor::decode::Error> {
+    let (inner_bundle_bytes, _) = hardy_cbor::decode::parse_array(payload_data, |arr, _, _| {
+        let record_type: u32 = arr.parse::<(u32, bool)>().map(|(v, _)| v)?;
+        if record_type != 64443 {
+            return Err(hardy_cbor::decode::Error::UnexpectedTag);
+        }
+
+        let arr_offset = arr.offset();
+        arr.parse_array(|content_arr, _, _| {
+            let _transmission_id: u64 = content_arr.parse::<(u64, bool)>().map(|(v, _)| v)?;
+            let _retransmission_time: u64 = content_arr.parse::<(u64, bool)>().map(|(v, _)| v)?;
+
+            let content_arr_offset = content_arr.offset();
+            content_arr.parse_value(|value, _, _| match value {
+                hardy_cbor::decode::Value::Bytes(r) => {
+                    let base = arr_offset
+                        .checked_add(content_arr_offset)
+                        .ok_or(hardy_cbor::decode::Error::TooBig)?;
+                    let absolute_start = base
+                        .checked_add(r.start)
+                        .ok_or(hardy_cbor::decode::Error::TooBig)?;
+                    let absolute_end = base
+                        .checked_add(r.end)
+                        .ok_or(hardy_cbor::decode::Error::TooBig)?;
+                    payload_data
+                        .get(absolute_start..absolute_end)
+                        .map(|s| s.to_vec())
+                        .ok_or(hardy_cbor::decode::Error::NeedMoreData(1))
+                }
+                hardy_cbor::decode::Value::ByteStream(ranges) => {
+                    let base = arr_offset
+                        .checked_add(content_arr_offset)
+                        .ok_or(hardy_cbor::decode::Error::TooBig)?;
+                    let mut acc = Vec::new();
+                    for r in ranges {
+                        let absolute_start = base
+                            .checked_add(r.start)
+                            .ok_or(hardy_cbor::decode::Error::TooBig)?;
+                        let absolute_end = base
+                            .checked_add(r.end)
+                            .ok_or(hardy_cbor::decode::Error::TooBig)?;
+                        let slice = payload_data
+                            .get(absolute_start..absolute_end)
+                            .ok_or(hardy_cbor::decode::Error::NeedMoreData(1))?;
+                        acc.extend_from_slice(slice);
+                    }
+                    Ok(acc)
+                }
+                _ => Err(hardy_cbor::decode::Error::IncorrectType(
+                    "Byte String",
+                    value.item_type(&[]),
+                )),
+            })
+        })
+    })?;
+    Ok(inner_bundle_bytes)
+}
+
+/// Check the nesting depth of a CBOR bundle payload (including BIBE-PDU 64443 wrappers)
+/// to prevent infinite BIBE forwarding loops.
 fn get_bundle_depth(data: &[u8]) -> usize {
     let mut depth = 0;
     let mut current_bytes = Bytes::copy_from_slice(data);
     while let Ok(parsed) = hardy_bpv7::parse::parse(current_bytes.clone()) {
         depth += 1;
-        if let Some(payload_block) = parsed.bundle.blocks.get(&1) {
-            if let Some(payload) = payload_block.payload(&parsed.data) {
-                current_bytes = Bytes::copy_from_slice(payload);
-            } else {
-                break;
-            }
-        } else {
+        let Some(payload) = parsed
+            .bundle
+            .blocks
+            .get(&1)
+            .and_then(|block| block.payload(&parsed.data))
+        else {
+            break;
+        };
+        let next_bytes = match parse_bibe_pdu(payload) {
+            Ok(inner) => Bytes::from(inner),
+            Err(_) => Bytes::copy_from_slice(payload),
+        };
+        if next_bytes.len() >= current_bytes.len() {
             break;
         }
+        current_bytes = next_bytes;
     }
     depth
 }
@@ -500,6 +568,51 @@ mod tests {
 
         // Depth of bundle2 should be 2
         assert_eq!(get_bundle_depth(&bundle2_bytes), 2);
+    }
+
+    #[test]
+    fn test_get_bundle_depth_unwraps_bibe_pdu_64443() {
+        let src = "dtn://node1/service".parse::<Eid>().unwrap();
+        let dst = "dtn://node2/bibe".parse::<Eid>().unwrap();
+
+        let wrap_bibe = |inner: &[u8], tx_id: u32| -> Vec<u8> {
+            let pdu_content = (tx_id, 0u32, hardy_cbor::encode::Bytes(inner));
+            let pdu = (64443u32, pdu_content);
+            let mut encoder = hardy_cbor::encode::Encoder::new();
+            encoder.emit(&pdu);
+            let bibe_payload = encoder.build();
+
+            let (_, outer_bytes) = Builder::new(src.clone(), dst.clone())
+                .with_payload(bibe_payload.into())
+                .with_lifetime(Duration::from_secs(3600))
+                .build(CreationTimestamp::now())
+                .unwrap();
+            outer_bytes.into_vec()
+        };
+
+        // Level 1: innermost application bundle
+        let (_, lvl1) = Builder::new(src.clone(), dst.clone())
+            .with_payload(b"deep-payload".to_vec().into())
+            .with_lifetime(Duration::from_secs(3600))
+            .build(CreationTimestamp::now())
+            .unwrap();
+        assert_eq!(get_bundle_depth(&lvl1), 1);
+
+        // Level 2: BIBE-PDU (64443) wrapping lvl1
+        let lvl2 = wrap_bibe(&lvl1, 1);
+        assert_eq!(get_bundle_depth(&lvl2), 2);
+
+        // Level 3: BIBE-PDU (64443) wrapping lvl2
+        let lvl3 = wrap_bibe(&lvl2, 2);
+        assert_eq!(get_bundle_depth(&lvl3), 3);
+
+        // Mixed: raw bundle wrapping lvl3 -> depth 4
+        let (_, lvl4_mixed) = Builder::new(src, dst)
+            .with_payload(std::borrow::Cow::Borrowed(&lvl3))
+            .with_lifetime(Duration::from_secs(3600))
+            .build(CreationTimestamp::now())
+            .unwrap();
+        assert_eq!(get_bundle_depth(&lvl4_mixed), 4);
     }
 
     #[test]
