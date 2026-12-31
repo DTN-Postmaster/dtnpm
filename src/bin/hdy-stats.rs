@@ -1,6 +1,8 @@
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use clap::Parser;
+use dtnpm_core::bounded::BoundedVecDeque;
+use dtnpm_core::cli_security::{KeyStore, VerifyPolicy};
 use dtnpm_core::{ExposeSecret, SecretString, resolve_grpc_port};
 use hardy_bpa::async_trait;
 use hardy_bpa::bpa::BpaRegistration;
@@ -9,12 +11,19 @@ use hardy_bpv7::builder::Builder;
 use hardy_bpv7::creation_timestamp::CreationTimestamp;
 use hardy_bpv7::eid::{Eid, NodeId, Service};
 use rusqlite::Connection;
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::io::AsyncBufReadExt;
 use tokio::sync::OnceCell;
 
 const MAX_STATS_REQUEST_BYTES: u64 = 64 * 1024;
+const MAX_PEER_STATS: usize = 256;
+const MAX_RATE_LIMIT_ENTRIES: usize = 4096;
+const PER_NODE_RATE_WINDOW: Duration = Duration::from_secs(10);
+const GLOBAL_MAX_REPLIES_PER_MIN: usize = 30;
+const GLOBAL_RATE_WINDOW: Duration = Duration::from_secs(60);
 
 /// hdy-stats: Statistics utility for Hardy BPA BPv7 instances.
 #[derive(Parser, Debug)]
@@ -63,6 +72,22 @@ struct Args {
     /// Allow replying to third-party report_to EIDs instead of source node authority
     #[arg(long = "allow-third-party-report-to")]
     allow_third_party_report_to: bool,
+
+    /// Path to keystore configuration file (defaults to ~/.config/dtn/keystore.toml)
+    #[arg(long = "keystore")]
+    keystore: Option<PathBuf>,
+
+    /// Inline verification key material (string or hex)
+    #[arg(long = "verify-key")]
+    verify_key: Option<SecretString>,
+
+    /// Path to single verification key file
+    #[arg(long = "verify-key-file")]
+    verify_key_file: Option<PathBuf>,
+
+    /// Verification policy for received stats query bundles (strict, warn, or ignore) (default = "strict")
+    #[arg(long = "verify-policy", default_value = "strict")]
+    verify_policy: VerifyPolicy,
 
     /// Optional Bearer authentication token for protected gRPC BPA endpoints
     #[arg(long, env = "DTN_HDY_TOKEN")]
@@ -210,13 +235,17 @@ impl Db {
              FROM bundle_traffic
              WHERE received_at >= ?
              GROUP BY source_eid
-             ORDER BY cnt DESC",
+             ORDER BY cnt DESC, source_eid ASC
+             LIMIT ?",
         )?;
-        let rows = stmt.query_map(rusqlite::params![since_timestamp], |row| {
-            let eid: String = row.get(0)?;
-            let count: i64 = row.get(1)?;
-            Ok((eid, count))
-        })?;
+        let rows = stmt.query_map(
+            rusqlite::params![since_timestamp, MAX_PEER_STATS as i64],
+            |row| {
+                let eid: String = row.get(0)?;
+                let count: i64 = row.get(1)?;
+                Ok((eid, count))
+            },
+        )?;
 
         let mut res = Vec::new();
         for r in rows {
@@ -255,6 +284,32 @@ fn parse_bundle_log_line(line: &str) -> Option<(String, String)> {
     }
 }
 
+fn eid_node_id(eid: &Eid) -> Option<NodeId> {
+    match eid {
+        Eid::LocalNode(_) => Some(NodeId::LocalNode),
+        Eid::LegacyIpn { fqnn, .. } | Eid::Ipn { fqnn, .. } => Some(NodeId::Ipn(*fqnn)),
+        Eid::Dtn { node_name, .. } => Some(NodeId::Dtn(node_name.clone())),
+        Eid::Null | Eid::Unknown { .. } => None,
+    }
+}
+
+fn extract_node_eid_key(eid: &Eid) -> String {
+    match eid {
+        Eid::Dtn { node_name, .. } => {
+            format!("dtn://{}/", node_name.node_name.to_ascii_lowercase())
+        }
+        Eid::Ipn { fqnn, .. } | Eid::LegacyIpn { fqnn, .. } => {
+            format!("ipn:{}.{}.0", fqnn.allocator_id, fqnn.node_number)
+        }
+        other => other.to_string(),
+    }
+}
+
+struct RateLimiterState {
+    per_node: HashMap<String, Instant>,
+    global_recent: BoundedVecDeque<Instant>,
+}
+
 // Stats Service implementation
 struct StatsApp {
     db: Arc<Db>,
@@ -262,6 +317,90 @@ struct StatsApp {
     endpoint: OnceCell<Eid>,
     verbose: bool,
     allow_third_party_report_to: bool,
+    keystore: KeyStore,
+    policy: VerifyPolicy,
+    rate_limit: Mutex<RateLimiterState>,
+}
+
+impl StatsApp {
+    fn new(
+        db: Arc<Db>,
+        verbose: bool,
+        allow_third_party_report_to: bool,
+        keystore: KeyStore,
+        policy: VerifyPolicy,
+    ) -> Self {
+        Self {
+            db,
+            sink: OnceCell::new(),
+            endpoint: OnceCell::new(),
+            verbose,
+            allow_third_party_report_to,
+            keystore,
+            policy,
+            rate_limit: Mutex::new(RateLimiterState {
+                per_node: HashMap::new(),
+                global_recent: BoundedVecDeque::new(GLOBAL_MAX_REPLIES_PER_MIN),
+            }),
+        }
+    }
+
+    fn verify_incoming(
+        &self,
+        data: &[u8],
+        source: &Eid,
+        err_out: &mut impl std::io::Write,
+    ) -> dtnpm::CliVerifyOutcome {
+        dtnpm::verify_cli_bundle_with_writer(
+            data,
+            source,
+            &self.keystore,
+            self.policy,
+            self.verbose,
+            err_out,
+        )
+    }
+
+    fn check_and_record_rate_limit(&self, node_key: &str) -> bool {
+        let now = Instant::now();
+        let mut guard = self.rate_limit.lock().unwrap_or_else(|e| e.into_inner());
+
+        while let Some(&front) = guard.global_recent.iter().next() {
+            if now.saturating_duration_since(front) >= GLOBAL_RATE_WINDOW {
+                guard.global_recent.pop_front();
+            } else {
+                break;
+            }
+        }
+        if guard.global_recent.len() >= guard.global_recent.capacity() {
+            return false;
+        }
+
+        if let Some(&last) = guard.per_node.get(node_key)
+            && now.saturating_duration_since(last) < PER_NODE_RATE_WINDOW
+        {
+            return false;
+        }
+
+        if guard.per_node.len() >= MAX_RATE_LIMIT_ENTRIES && !guard.per_node.contains_key(node_key)
+        {
+            guard
+                .per_node
+                .retain(|_, ts| now.saturating_duration_since(*ts) < PER_NODE_RATE_WINDOW);
+            if guard.per_node.len() >= MAX_RATE_LIMIT_ENTRIES
+                && let Some(oldest) = guard
+                    .per_node
+                    .iter()
+                    .min_by_key(|(_, ts)| *ts)
+                    .map(|(k, _)| k.clone())
+            {
+                guard.per_node.remove(&oldest);
+            }
+        }
+
+        guard.per_node.insert(node_key.to_string(), now);
+        guard.global_recent.push_back_or_drop(now)
+    }
 }
 
 #[async_trait]
@@ -314,15 +453,44 @@ impl BpaService for StatsApp {
         };
         let request_bundle = parsed.bundle;
 
+        if request_bundle.primary.id.source.is_null()
+            || request_bundle.primary.flags.is_admin_record
+        {
+            if self.verbose {
+                eprintln!("Ignoring stats request from null source or admin record");
+            }
+            return Ok(());
+        }
+
+        if self.verify_incoming(
+            &data,
+            &request_bundle.primary.id.source,
+            &mut std::io::stderr(),
+        ) == dtnpm::CliVerifyOutcome::Drop
+        {
+            return Ok(());
+        }
+
+        let node_key = extract_node_eid_key(&request_bundle.primary.id.source);
+        if !self.check_and_record_rate_limit(&node_key) {
+            if self.verbose {
+                eprintln!("Rate-limited stats query from {node_key}");
+            }
+            return Ok(());
+        }
+
         // Prioritize report_to only if explicitly allowed or matching source node authority
         let reply_dest = if let Eid::Null = request_bundle.primary.report_to {
             request_bundle.primary.id.source.clone()
         } else if self.allow_third_party_report_to {
             request_bundle.primary.report_to.clone()
         } else {
-            let report_node = NodeId::try_from(request_bundle.primary.report_to.clone()).ok();
-            let source_node = NodeId::try_from(request_bundle.primary.id.source.clone()).ok();
-            if report_node.is_some() && report_node == source_node {
+            let report_node = eid_node_id(&request_bundle.primary.report_to);
+            let source_node = eid_node_id(&request_bundle.primary.id.source);
+            if report_node.is_some()
+                && !matches!(report_node, Some(NodeId::LocalNode))
+                && report_node == source_node
+            {
                 request_bundle.primary.report_to.clone()
             } else {
                 eprintln!(
@@ -364,9 +532,11 @@ impl BpaService for StatsApp {
             .get()
             .cloned()
             .unwrap_or_else(|| request_bundle.primary.destination.clone());
-        let reply_matches_source_node = NodeId::try_from(reply_dest.clone()).ok().is_some()
-            && NodeId::try_from(reply_dest.clone()).ok()
-                == NodeId::try_from(request_bundle.primary.id.source.clone()).ok();
+        let reply_node = eid_node_id(&reply_dest);
+        let source_node = eid_node_id(&request_bundle.primary.id.source);
+        let reply_matches_source_node = reply_node.is_some()
+            && !matches!(reply_node, Some(NodeId::LocalNode))
+            && reply_node == source_node;
 
         let mut builder = Builder::new(source_eid.clone(), reply_dest.clone())
             .with_payload(response_text.into_bytes().into())
@@ -683,6 +853,17 @@ async fn main() -> Result<()> {
         eprintln!("Connecting to Hardy BPA at {}", grpc_addr);
     }
 
+    let mut keystore = dtnpm::load_cli_keystore(args.keystore.as_deref())?;
+
+    if args.verify_key.is_some() || args.verify_key_file.is_some() {
+        let key_mat = dtnpm::load_cli_key(
+            args.verify_key.as_ref(),
+            args.verify_key_file.as_deref(),
+            "Verification key file",
+        )?;
+        keystore.add_key("*", &key_mat.raw);
+    }
+
     let resolved_token =
         dtnpm::resolve_bearer_token(args.token.clone(), args.token_file.as_deref())?;
     let (remote_bpa, _grpc_guard) = dtnpm_core::create_remote_bpa(
@@ -690,13 +871,13 @@ async fn main() -> Result<()> {
         resolved_token.as_ref().map(ExposeSecret::expose_secret),
         args.socket.as_deref(),
     )?;
-    let app = Arc::new(StatsApp {
-        db: db.clone(),
-        sink: OnceCell::new(),
-        endpoint: OnceCell::new(),
-        verbose: args.verbose,
-        allow_third_party_report_to: args.allow_third_party_report_to,
-    });
+    let app = Arc::new(StatsApp::new(
+        db.clone(),
+        args.verbose,
+        args.allow_third_party_report_to,
+        keystore,
+        args.verify_policy,
+    ));
 
     let service_id = if let Ok(num) = args.service.parse::<u32>() {
         Service::Ipn(num)
@@ -820,13 +1001,7 @@ mod tests {
     async fn on_deliver_rejects_oversized_bundle_before_buffering_stream() {
         let temp = tempfile::tempdir().unwrap();
         let db = Arc::new(Db::new(temp.path().join("stats.db")).unwrap());
-        let app = StatsApp {
-            db,
-            sink: OnceCell::new(),
-            endpoint: OnceCell::new(),
-            verbose: false,
-            allow_third_party_report_to: false,
-        };
+        let app = StatsApp::new(db, false, false, KeyStore::empty(), VerifyPolicy::Ignore);
         let recv_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut stream = TrackingRejectStream {
             recv_called: recv_called.clone(),
@@ -854,5 +1029,205 @@ mod tests {
             !recv_called.load(std::sync::atomic::Ordering::SeqCst),
             "buffer_stream must not pull segments when total_len exceeds limit"
         );
+    }
+
+    #[test]
+    fn test_query_window_enforces_max_peer_stats_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = Db::new(temp.path().join("stats.db")).unwrap();
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+
+        for i in 0..300 {
+            db.record_bundle(&format!("b-{i}"), &format!("dtn://peer-{i}/svc"), now)
+                .unwrap();
+        }
+
+        let report = db.get_stats().unwrap();
+        assert_eq!(
+            report.stats_24h.len(),
+            256,
+            "query_window must bound returned peer rows via SQL LIMIT"
+        );
+        assert_eq!(report.stats_week.len(), 256);
+        assert_eq!(report.stats_month.len(), 256);
+    }
+
+    struct RecordingSink {
+        sent_count: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl ServiceSink for RecordingSink {
+        async fn unregister(&self) {}
+
+        async fn send(
+            &self,
+            _bundle: &mut dyn hardy_bpa::stream::Receiver<hardy_bpa::stream::Segment>,
+        ) -> hardy_bpa::services::Result<hardy_bpv7::bundle::Id> {
+            self.sent_count
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(hardy_bpv7::bundle::Id {
+                source: "dtn://local/stats".parse().unwrap(),
+                timestamp: CreationTimestamp::now(),
+                fragment_info: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_on_deliver_rate_limits_same_node_requests() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = Arc::new(Db::new(temp.path().join("stats.db")).unwrap());
+        let app = StatsApp::new(db, false, false, KeyStore::empty(), VerifyPolicy::Ignore);
+        let sent_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let local_eid: Eid = "dtn://local/stats".parse().unwrap();
+        app.on_register(
+            &local_eid,
+            Box::new(RecordingSink {
+                sent_count: sent_count.clone(),
+            }),
+        )
+        .await;
+
+        for svc in ["client1", "client2"] {
+            let src: Eid = format!("dtn://peer1/{svc}").parse().unwrap();
+            let (_, raw) = Builder::new(src.clone(), local_eid.clone())
+                .with_payload(b"".as_slice().into())
+                .with_lifetime(std::time::Duration::from_secs(60))
+                .build(CreationTimestamp::now())
+                .unwrap();
+            let bundle_id = hardy_bpv7::bundle::Id {
+                source: src,
+                timestamp: CreationTimestamp::now(),
+                fragment_info: None,
+            };
+            let mut stream = Bytes::from(raw.into_vec());
+            app.on_deliver(
+                &bundle_id,
+                time::OffsetDateTime::now_utc(),
+                stream.len() as u64,
+                &mut stream,
+            )
+            .await
+            .unwrap();
+        }
+
+        // Wait briefly for spawned send tasks
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(
+            sent_count.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "second rapid request from same node must be rate-limited"
+        );
+    }
+
+    #[test]
+    fn test_global_rate_limit_caps_multi_node_flood() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = Arc::new(Db::new(temp.path().join("stats.db")).unwrap());
+        let app = StatsApp::new(db, false, false, KeyStore::empty(), VerifyPolicy::Ignore);
+
+        for i in 0..GLOBAL_MAX_REPLIES_PER_MIN {
+            assert!(
+                app.check_and_record_rate_limit(&format!("dtn://node-{i}/")),
+                "request {i} should be allowed"
+            );
+        }
+        assert!(
+            !app.check_and_record_rate_limit("dtn://node-overflow/"),
+            "global cap must reject overflow request"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_bpsec_strict_default_and_signature_enforcement() -> anyhow::Result<()> {
+        let default_args = Args::try_parse_from(["hdy-stats"])?;
+        assert_eq!(default_args.verify_policy, VerifyPolicy::Strict);
+
+        let warn_args = Args::try_parse_from([
+            "hdy-stats",
+            "--verify-policy",
+            "warn",
+            "--keystore",
+            "/tmp/keystore.toml",
+        ])?;
+        assert_eq!(warn_args.verify_policy, VerifyPolicy::Warn);
+        assert_eq!(
+            warn_args.keystore,
+            Some(PathBuf::from("/tmp/keystore.toml"))
+        );
+
+        let temp = tempfile::tempdir()?;
+        let db = Arc::new(Db::new(temp.path().join("stats.db"))?);
+        let secret = "stats-bpsec-secret";
+        let key_mat = dtnpm_core::cli_security::load_key(Some(secret), None)?;
+        let wrong_key = dtnpm_core::cli_security::load_key(Some("wrong-secret"), None)?;
+
+        let mut ks = KeyStore::empty();
+        ks.add_key("dtn://peer1/*", secret.as_bytes());
+
+        let app = StatsApp::new(db, false, false, ks, VerifyPolicy::Strict);
+        let sent_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let local_eid: Eid = "dtn://local/stats".parse()?;
+        app.on_register(
+            &local_eid,
+            Box::new(RecordingSink {
+                sent_count: sent_count.clone(),
+            }),
+        )
+        .await;
+
+        let src: Eid = "dtn://peer1/client".parse()?;
+        let (_, unsigned) = Builder::new(src.clone(), local_eid.clone())
+            .with_payload(b"".as_slice().into())
+            .with_lifetime(Duration::from_secs(60))
+            .build(CreationTimestamp::now())
+            .map_err(|e| anyhow::anyhow!("build: {e}"))?;
+        let (_, bad_signed) = dtnpm_core::cli_security::sign_bundle(&unsigned, &wrong_key, None)?;
+        let (_, good_signed) = dtnpm_core::cli_security::sign_bundle(&unsigned, &key_mat, None)?;
+
+        let bid = hardy_bpv7::bundle::Id {
+            source: src,
+            timestamp: CreationTimestamp::now(),
+            fragment_info: None,
+        };
+
+        // 1. Unsigned request under Strict -> dropped (and must NOT burn rate limit!)
+        let mut s1 = Bytes::from(unsigned.into_vec());
+        app.on_deliver(
+            &bid,
+            time::OffsetDateTime::now_utc(),
+            s1.len() as u64,
+            &mut s1,
+        )
+        .await?;
+
+        // 2. Badly signed request under Strict -> dropped (and must NOT burn rate limit!)
+        let mut s2 = Bytes::from(bad_signed);
+        app.on_deliver(
+            &bid,
+            time::OffsetDateTime::now_utc(),
+            s2.len() as u64,
+            &mut s2,
+        )
+        .await?;
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(sent_count.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 3. Validly signed request under Strict -> accepted and replied!
+        let mut s3 = Bytes::from(good_signed);
+        app.on_deliver(
+            &bid,
+            time::OffsetDateTime::now_utc(),
+            s3.len() as u64,
+            &mut s3,
+        )
+        .await?;
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(sent_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        Ok(())
     }
 }
