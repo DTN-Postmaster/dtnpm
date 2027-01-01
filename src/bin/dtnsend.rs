@@ -1,7 +1,7 @@
 use anyhow::Context;
 use bytes::Bytes;
 use clap::Parser;
-use dtnpm_core::{NoopSenderCla, normalize_eid, resolve_grpc_port};
+use dtnpm_core::{ExposeSecret, NoopSenderCla, SecretString, normalize_eid, resolve_grpc_port};
 use hardy_bpa::bpa::BpaRegistration;
 use hardy_bpv7::builder::Builder;
 use hardy_bpv7::creation_timestamp::CreationTimestamp;
@@ -47,11 +47,11 @@ struct Args {
 
     /// Inline key material for bundle signing (string or hex)
     #[clap(long = "sign-key")]
-    sign_key: Option<String>,
+    sign_key: Option<SecretString>,
 
     /// Path to file containing key material for bundle signing
     #[clap(long = "sign-key-file")]
-    sign_key_file: Option<String>,
+    sign_key_file: Option<std::path::PathBuf>,
 
     /// Security Source EID for BPSec BIB (defaults to bundle source EID)
     #[clap(long = "security-source")]
@@ -59,7 +59,7 @@ struct Args {
 
     /// Optional Bearer authentication token for protected gRPC BPA endpoints
     #[clap(long, env = "DTN_HDY_TOKEN")]
-    token: Option<String>,
+    token: Option<SecretString>,
 
     /// Path to a file containing the Bearer authentication token (0600 recommended)
     #[clap(long = "token-file", value_name = "FILE", env = "DTN_HDY_TOKEN_FILE")]
@@ -123,10 +123,10 @@ fn build_and_sign_bundle(
         .build(CreationTimestamp::now())
         .context("failed to build bundle")?;
 
-    dtnpm_core::cli_security::maybe_sign_bundle(
+    dtnpm::maybe_sign_cli_bundle(
         bundle,
         binbundle.into_vec(),
-        args.sign_key.as_deref(),
+        args.sign_key.as_ref(),
         args.sign_key_file.as_deref(),
         args.security_source.as_deref(),
         args.verbose,
@@ -208,7 +208,7 @@ async fn main() -> anyhow::Result<()> {
             dtnpm::resolve_bearer_token(args.token.clone(), args.token_file.as_deref())?;
         let (remote_bpa, _grpc_guard) = dtnpm_core::create_remote_bpa(
             &grpc_addr,
-            resolved_token.as_deref(),
+            resolved_token.as_ref().map(ExposeSecret::expose_secret),
             args.socket.as_deref(),
         )?;
         let sender_cla = Arc::new(NoopSenderCla::default());

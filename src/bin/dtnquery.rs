@@ -160,7 +160,7 @@ impl StorageConfig {
     }
 }
 
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Clone, serde::Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 enum MetadataConfig {
     #[serde(rename = "memory")]
@@ -177,6 +177,23 @@ enum MetadataConfig {
         #[serde(rename = "database-url")]
         database_url: String,
     },
+}
+
+impl std::fmt::Debug for MetadataConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Memory => f.write_str("Memory"),
+            Self::Sqlite { db_dir, db_name } => f
+                .debug_struct("Sqlite")
+                .field("db_dir", db_dir)
+                .field("db_name", db_name)
+                .finish(),
+            Self::Postgres { .. } => f
+                .debug_struct("Postgres")
+                .field("database_url", &"[REDACTED]")
+                .finish(),
+        }
+    }
 }
 
 impl Default for MetadataConfig {
@@ -756,12 +773,15 @@ storage:
 storage:
   metadata:
     type: postgres
-    database-url: "postgres://localhost/db"
+    database-url: "postgres://user:supersecret@localhost/db"
 "#;
         let config = test_load_config(yaml, "test_postgres_config.yaml");
+        let dbg = format!("{config:?}");
+        assert!(!dbg.contains("supersecret"));
+        assert!(dbg.contains("REDACTED"));
         match config.storage.effective_metadata() {
             MetadataConfig::Postgres { database_url } => {
-                assert_eq!(database_url, "postgres://localhost/db");
+                assert_eq!(database_url, "postgres://user:supersecret@localhost/db");
             }
             _ => panic!("Expected Postgres metadata config"),
         }

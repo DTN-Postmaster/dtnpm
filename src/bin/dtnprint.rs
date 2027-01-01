@@ -1,12 +1,14 @@
 use clap::Parser;
-use dtnpm_core::cli_security::{KeyStore, VerifyPolicy, load_key};
-use dtnpm_core::resolve_grpc_port;
+use dtnpm_core::cli_security::{KeyStore, VerifyPolicy};
+use dtnpm_core::{ExposeSecret, SecretString, resolve_grpc_port};
 use hardy_bpa::async_trait;
 use hardy_bpa::bpa::BpaRegistration;
 use hardy_bpa::services::{Service as BpaService, ServiceSink};
 use hardy_bpv7::eid::{Eid, Service};
 use std::sync::Arc;
 use tokio::sync::OnceCell;
+
+const DEFAULT_MAX_BUNDLE_SIZE_MB: u64 = 16;
 
 /// A simple utility to receive textual BPv7 bundles from a Hardy BPA instance and print them to stdout.
 #[derive(Parser, Debug)]
@@ -34,22 +36,26 @@ struct Args {
 
     /// Inline verification key material (string or hex)
     #[arg(long = "verify-key")]
-    verify_key: Option<String>,
+    verify_key: Option<SecretString>,
 
     /// Path to single verification key file
     #[arg(long = "verify-key-file")]
-    verify_key_file: Option<String>,
+    verify_key_file: Option<std::path::PathBuf>,
 
     /// Verification policy for received bundles (strict, warn, or ignore) (default = "warn")
     #[arg(long = "verify-policy", default_value = "warn")]
     verify_policy: VerifyPolicy,
 
+    /// Maximum accepted bundle size in MiB before buffering (default = 16, 0 = unlimited)
+    #[arg(long = "max-size-mb", default_value_t = DEFAULT_MAX_BUNDLE_SIZE_MB)]
+    max_size_mb: u64,
+
     /// Optional Bearer authentication token for protected gRPC BPA endpoints
     #[arg(long, env = "DTN_HDY_TOKEN")]
-    token: Option<String>,
+    token: Option<SecretString>,
 
     /// Path to a file containing the Bearer authentication token (0600 recommended)
-    #[arg(long = "token-file", value_name = "FILE")]
+    #[arg(long = "token-file", value_name = "FILE", env = "DTN_HDY_TOKEN_FILE")]
     token_file: Option<std::path::PathBuf>,
 
     /// Optional Unix Domain Socket path for connecting to a protected local BPA
@@ -63,6 +69,7 @@ struct PrintService {
     verbose: bool,
     keystore: KeyStore,
     policy: VerifyPolicy,
+    max_size_bytes: u64,
 }
 
 impl PrintService {
@@ -104,6 +111,16 @@ impl BpaService for PrintService {
         total_len: u64,
         stream: &mut dyn hardy_bpa::stream::Receiver<hardy_bpa::stream::Segment>,
     ) -> hardy_bpa::services::Result<()> {
+        if self.max_size_bytes > 0 && total_len > self.max_size_bytes {
+            eprintln!(
+                "WARNING: Dropping oversized bundle ({} bytes > {} byte limit).",
+                total_len, self.max_size_bytes
+            );
+            return Err(hardy_bpa::services::Error::PayloadTooLarge {
+                size: total_len,
+                max: self.max_size_bytes,
+            });
+        }
         let data = hardy_bpa::stream::buffer_stream(stream, total_len).await?;
         let (source, text, routing_ext) = match hardy_bpv7::parse::parse(data.clone()) {
             Ok(parsed) => {
@@ -215,10 +232,14 @@ async fn main() -> anyhow::Result<()> {
         eprintln!("Connecting to Hardy BPA at {}", grpc_addr);
     }
 
-    let mut keystore = KeyStore::load_default_or(args.keystore.as_deref())?;
+    let mut keystore = dtnpm::load_cli_keystore(args.keystore.as_deref())?;
 
     if args.verify_key.is_some() || args.verify_key_file.is_some() {
-        let key_mat = load_key(args.verify_key.as_deref(), args.verify_key_file.as_deref())?;
+        let key_mat = dtnpm::load_cli_key(
+            args.verify_key.as_ref(),
+            args.verify_key_file.as_deref(),
+            "Verification key file",
+        )?;
         keystore.add_key("*", &key_mat.raw);
     }
 
@@ -227,7 +248,7 @@ async fn main() -> anyhow::Result<()> {
     let resolved_token = dtnpm::resolve_bearer_token(args.token, args.token_file.as_deref())?;
     let (remote_bpa, _grpc_guard) = dtnpm_core::create_remote_bpa(
         &grpc_addr,
-        resolved_token.as_deref(),
+        resolved_token.as_ref().map(ExposeSecret::expose_secret),
         args.socket.as_deref(),
     )?;
     let disconnected = Arc::new(tokio::sync::Notify::new());
@@ -237,6 +258,7 @@ async fn main() -> anyhow::Result<()> {
         verbose: args.verbose,
         keystore,
         policy,
+        max_size_bytes: args.max_size_mb.saturating_mul(1024 * 1024),
     });
 
     let service_id = if let Ok(num) = args.service.parse::<u32>() {
@@ -282,6 +304,7 @@ mod tests {
             verbose,
             keystore: KeyStore::empty(),
             policy,
+            max_size_bytes: DEFAULT_MAX_BUNDLE_SIZE_MB * 1024 * 1024,
         }
     }
 
@@ -342,5 +365,53 @@ mod tests {
         assert!(String::from_utf8(buf)?.contains("WARNING: Unsigned bundle received from"));
 
         Ok(())
+    }
+
+    struct TrackingRejectStream {
+        recv_called: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait]
+    impl hardy_bpa::stream::Receiver<hardy_bpa::stream::Segment> for TrackingRejectStream {
+        async fn recv(
+            &mut self,
+        ) -> core::result::Result<hardy_bpa::stream::Segment, hardy_bpa::stream::RecvError>
+        {
+            self.recv_called
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            Err(hardy_bpa::stream::RecvError)
+        }
+    }
+
+    #[tokio::test]
+    async fn on_deliver_rejects_oversized_bundle_before_buffering_stream() {
+        let svc = make_service(VerifyPolicy::Ignore, false);
+        let recv_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut stream = TrackingRejectStream {
+            recv_called: recv_called.clone(),
+        };
+        let bundle_id = hardy_bpv7::bundle::Id {
+            source: "dtn://node1/sender".parse().unwrap(),
+            timestamp: CreationTimestamp::now(),
+            fragment_info: None,
+        };
+
+        let res = svc
+            .on_deliver(
+                &bundle_id,
+                time::OffsetDateTime::now_utc(),
+                128 * 1024 * 1024,
+                &mut stream,
+            )
+            .await;
+
+        assert!(
+            matches!(res, Err(hardy_bpa::services::Error::PayloadTooLarge { .. })),
+            "expected PayloadTooLarge, got {res:?}"
+        );
+        assert!(
+            !recv_called.load(std::sync::atomic::Ordering::SeqCst),
+            "buffer_stream must not pull segments when total_len exceeds limit"
+        );
     }
 }

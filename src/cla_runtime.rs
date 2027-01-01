@@ -3496,6 +3496,7 @@ impl ClaEngineFactory for HamClaEngineFactory {
                         .collect(),
                     cscl: Default::default(),
                     monitor_beacons: mercury_cfg.monitor_beacons,
+                    ..Default::default()
                 };
                 let cla = Arc::new(dtnpm_cla_mercury_arq::MercuryCla::new(m_cfg));
                 if !cfg.enabled {

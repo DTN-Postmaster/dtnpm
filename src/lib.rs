@@ -5,9 +5,10 @@
 //! into cohesive deployment profiles (`desktop`, `amsat`, `node-headless`, `webui-remote`, `minimal`).
 
 pub use dtnpm_core::{
-    BpaClient, GrpcBpaClient, LocalBpaClient, MockBpa, NoopSenderCla, ServiceTracker, basket,
-    bundle_inspector, cla_manager, cli_security, config, coordinator, internal_storage, log_buffer,
-    normalize_eid, pacing, resolve_grpc_port, routing, security,
+    BpaClient, ExposeSecret, GrpcBpaClient, LocalBpaClient, MockBpa, NoopSenderCla, SecretBox,
+    SecretString, ServiceTracker, basket, bounded, bundle_inspector, cla_manager, cli_security,
+    config, coordinator, internal_storage, log_buffer, normalize_eid, pacing, resolve_grpc_port,
+    routing, secure_fs, security,
 };
 
 pub use config::HamConfig;
@@ -50,39 +51,169 @@ pub use server::HamServer;
 pub mod wizard;
 pub use wizard::{run_interactive_wizard, run_wizard};
 
-/// Resolves an optional gRPC/WebUI bearer token from an explicit CLI/env value or `--token-file`.
+/// Default maximum size (in bytes) permitted when validating CLI key or keystore files.
+pub const MAX_CLI_SECRET_FILE_BYTES: u64 = 64 * 1024;
+
+/// Resolves an optional gRPC/WebUI bearer token from `--token-file` or an inline CLI/env value.
+///
+/// Delegates to [`dtnpm_core::secure_fs::resolve_cli_token`] with
+/// [`dtnpm_core::secure_fs::DEFAULT_MAX_TOKEN_FILE_BYTES`], preferring `--token-file`,
+/// rejecting symlinks, FIFOs, oversized, and empty files, warning on overly permissive Unix
+/// modes (`mode & 0o077 != 0`), and returning a [`SecretString`] that redacts `Debug` output
+/// and zeroizes memory on drop.
 pub fn resolve_bearer_token(
-    token: Option<String>,
+    token: Option<SecretString>,
     token_file: Option<&std::path::Path>,
-) -> anyhow::Result<Option<String>> {
-    if let Some(t) = token {
-        let trimmed = t.trim().to_string();
-        if !trimmed.is_empty() {
-            return Ok(Some(trimmed));
-        }
+) -> anyhow::Result<Option<SecretString>> {
+    dtnpm_core::secure_fs::resolve_cli_token(
+        token,
+        token_file,
+        dtnpm_core::secure_fs::DEFAULT_MAX_TOKEN_FILE_BYTES,
+    )
+}
+
+/// Validates a sensitive CLI file (keystore or signing/verification key) without following
+/// symlinks or blocking on FIFOs, warns if Unix file permissions are overly permissive, and
+/// enforces an upper bound on file size.
+pub fn validate_secret_file(
+    path: &std::path::Path,
+    label: &str,
+    max_bytes: u64,
+) -> anyhow::Result<()> {
+    let file = dtnpm_core::secure_fs::open_regular_nofollow(path)
+        .map_err(|e| anyhow::anyhow!("Failed to open {label} '{}': {e}", path.display()))?;
+    dtnpm_core::secure_fs::warn_if_permissive_mode(path, label);
+    let meta = file.metadata().map_err(|e| {
+        anyhow::anyhow!(
+            "Failed to inspect metadata for {label} '{}': {e}",
+            path.display()
+        )
+    })?;
+    if meta.len() > max_bytes {
+        anyhow::bail!(
+            "{label} '{}' exceeds maximum allowed size of {max_bytes} bytes",
+            path.display()
+        );
     }
-    if let Some(path) = token_file {
-        let content = std::fs::read_to_string(path)
-            .map_err(|e| anyhow::anyhow!("Failed to read token file '{}': {e}", path.display()))?;
-        let trimmed = content.trim().to_string();
-        if trimmed.is_empty() {
-            anyhow::bail!("Token file '{}' is empty", path.display());
+    Ok(())
+}
+
+fn is_missing_keystore_open_error(err: &anyhow::Error) -> bool {
+    err.to_string().starts_with("Failed to open Keystore file")
+        && err.chain().any(|cause| {
+            cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::NotFound)
+        })
+}
+
+/// Loads a CLI BPSec [`KeyStore`](crate::cli_security::KeyStore) from `path_opt` or the default
+/// `~/.config/dtn/keystore.toml` location, delegating atomically to
+/// [`KeyStore::load_file`](crate::cli_security::KeyStore::load_file) (which uses
+/// `open_regular_nofollow` to prevent TOCTOU races, reject symlinks/FIFOs, and enforce size bounds).
+pub fn load_cli_keystore(
+    path_opt: Option<&std::path::Path>,
+) -> anyhow::Result<crate::cli_security::KeyStore> {
+    if let Some(path) = path_opt {
+        crate::cli_security::KeyStore::load_file(path)
+    } else if let Some(default_path) = crate::cli_security::default_keystore_path() {
+        match crate::cli_security::KeyStore::load_file(&default_path) {
+            Ok(store) => Ok(store),
+            Err(err) if is_missing_keystore_open_error(&err) => {
+                Ok(crate::cli_security::KeyStore::empty())
+            }
+            Err(err) => Err(err),
         }
-        return Ok(Some(trimmed));
+    } else {
+        Ok(crate::cli_security::KeyStore::empty())
     }
-    Ok(None)
+}
+
+/// Loads BPSec key material from an inline [`SecretString`] or a key file path,
+/// delegating atomically to [`crate::cli_security::load_key`] (`open_regular_nofollow`).
+pub fn load_cli_key(
+    key: Option<&SecretString>,
+    key_file: Option<&std::path::Path>,
+    label: &str,
+) -> anyhow::Result<crate::cli_security::KeyMaterial> {
+    let file_str = if let Some(path) = key_file {
+        let s = path.to_str().ok_or_else(|| {
+            anyhow::anyhow!("{label} path '{}' is not valid UTF-8", path.display())
+        })?;
+        Some(s)
+    } else {
+        if key.is_some() {
+            tracing::warn!(
+                "{label} supplied inline on the command line; prefer a 0600 key file to avoid exposing key material in process listings"
+            );
+        }
+        None
+    };
+    crate::cli_security::load_key(key.map(ExposeSecret::expose_secret), file_str)
+}
+
+/// Signs a bundle if inline or file-based BPSec key material is supplied.
+pub fn maybe_sign_cli_bundle(
+    bundle: hardy_bpv7::bundle::Bundle,
+    binbundle: Vec<u8>,
+    sign_key: Option<&SecretString>,
+    sign_key_file: Option<&std::path::Path>,
+    security_source: Option<&str>,
+    verbose: bool,
+) -> anyhow::Result<(hardy_bpv7::bundle::Bundle, Vec<u8>)> {
+    if sign_key.is_some() || sign_key_file.is_some() {
+        let key_mat = load_cli_key(sign_key, sign_key_file, "Signing key file")?;
+        let sec_source = if let Some(sec_str) = security_source {
+            Some(
+                crate::normalize_eid(sec_str)
+                    .parse::<hardy_bpv7::eid::Eid>()
+                    .map_err(|e| anyhow::anyhow!("Invalid security source EID: {e}"))?,
+            )
+        } else {
+            None
+        };
+        if verbose {
+            eprintln!("Signing bundle with HMAC-SHA256...");
+        }
+        crate::cli_security::sign_bundle(&binbundle, &key_mat, sec_source)
+    } else {
+        Ok((bundle, binbundle))
+    }
 }
 
 /// Outcome of applying a CLI [`VerifyPolicy`](crate::cli_security::VerifyPolicy) to an incoming bundle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CliVerifyOutcome {
-    /// Bundle is accepted for further processing (`Ignore`, `Warn`, or verified `Valid` under `Strict`).
+    /// Bundle is accepted for further processing (`Ignore`, `Warn` for `Unsigned`/missing-key, or verified `Valid`).
     Accept {
         /// `true` iff BPSec verification ran and succeeded (`VerifyResult::Valid`).
         signature_valid: bool,
     },
-    /// Bundle must be dropped (rejected under `VerifyPolicy::Strict`).
+    /// Bundle must be dropped (cryptographically invalid signature under `Warn`/`Strict`, or unverified under `Strict`).
     Drop,
+}
+
+fn is_pure_missing_key(
+    data: &[u8],
+    keystore: &crate::cli_security::KeyStore,
+    reason: &str,
+) -> bool {
+    if !reason.starts_with("Missing key") {
+        return false;
+    }
+    let Ok(parsed) = hardy_bpv7::parse::parse(bytes::Bytes::copy_from_slice(data)) else {
+        return false;
+    };
+    let mut has_payload_bib = false;
+    for ops in parsed.bibs.values() {
+        if ops.operations().contains_key(&1) {
+            has_payload_bib = true;
+            if !keystore.find_keys(ops.source()).is_empty() {
+                return false;
+            }
+        }
+    }
+    has_payload_bib
 }
 
 fn evaluate_cli_verify(
@@ -116,14 +247,25 @@ fn evaluate_cli_verify(
                 "WARNING: Signature verification failed for {source}: {reason}\nBundle dropped due to strict verification policy.\n"
             )),
         ),
-        (VerifyPolicy::Warn, VerifyResult::Invalid(reason)) => (
-            CliVerifyOutcome::Accept {
-                signature_valid: false,
-            },
-            Some(format!(
-                "WARNING: Signature verification failed for {source}: {reason}\n"
-            )),
-        ),
+        (VerifyPolicy::Warn, VerifyResult::Invalid(reason)) => {
+            if is_pure_missing_key(data, keystore, &reason) {
+                (
+                    CliVerifyOutcome::Accept {
+                        signature_valid: false,
+                    },
+                    Some(format!(
+                        "WARNING: Signature verification failed for {source}: {reason}\n"
+                    )),
+                )
+            } else {
+                (
+                    CliVerifyOutcome::Drop,
+                    Some(format!(
+                        "WARNING: Signature verification failed for {source}: {reason}\nBundle dropped due to invalid signature.\n"
+                    )),
+                )
+            }
+        }
         (VerifyPolicy::Strict, VerifyResult::Unsigned) => (
             CliVerifyOutcome::Drop,
             Some(format!(
@@ -151,8 +293,8 @@ fn evaluate_cli_verify(
 /// Policy semantics (ADR 0007):
 /// - [`VerifyPolicy::Ignore`](crate::cli_security::VerifyPolicy::Ignore): skips verification and emits no output.
 /// - [`VerifyPolicy::Warn`](crate::cli_security::VerifyPolicy::Warn): unconditionally emits a `WARNING:` line
-///   for `Unsigned` and `Invalid` (including missing-key and parse errors) regardless of `verbose`,
-///   and accepts the bundle.
+///   for `Unsigned` and missing-key bundles (accepting them), and fails closed by dropping bundles whose
+///   signature is cryptographically invalid, malformed, or mismatched.
 /// - [`VerifyPolicy::Strict`](crate::cli_security::VerifyPolicy::Strict): fails closed by dropping `Unsigned`
 ///   and `Invalid` bundles (emitting a `WARNING:` line), accepting only `VerifyResult::Valid`.
 pub fn verify_cli_bundle_with_writer(
@@ -190,7 +332,11 @@ pub fn verify_cli_bundle(
 
 #[cfg(test)]
 mod tests {
-    use super::{CliVerifyOutcome, resolve_bearer_token, verify_cli_bundle_with_writer};
+    use super::{
+        CliVerifyOutcome, ExposeSecret, MAX_CLI_SECRET_FILE_BYTES, SecretString, load_cli_key,
+        load_cli_keystore, resolve_bearer_token, validate_secret_file,
+        verify_cli_bundle_with_writer,
+    };
     use crate::cli_security::{KeyStore, VerifyPolicy, load_key, sign_bundle};
     use hardy_bpv7::builder::Builder;
     use hardy_bpv7::creation_timestamp::CreationTimestamp;
@@ -228,21 +374,109 @@ mod tests {
     }
 
     #[test]
-    fn test_resolve_bearer_token_prefers_inline_else_reads_file() {
+    fn test_resolve_bearer_token_prefers_file_and_hardens_secret_io() {
         let dir = tempfile::tempdir().unwrap();
         let tok_path = dir.path().join("token");
         std::fs::write(&tok_path, "  secret-file-token\n").unwrap();
 
-        let from_file = resolve_bearer_token(None, Some(&tok_path)).unwrap();
-        assert_eq!(from_file.as_deref(), Some("secret-file-token"));
+        let from_file = resolve_bearer_token(None, Some(&tok_path))
+            .unwrap()
+            .expect("file token");
+        assert_eq!(from_file.expose_secret(), "secret-file-token");
+        let dbg = format!("{from_file:?}");
+        assert!(!dbg.contains("secret-file-token"));
+        assert!(dbg.contains("REDACTED"));
 
-        let inline_wins =
-            resolve_bearer_token(Some("inline-tok".to_string()), Some(&tok_path)).unwrap();
-        assert_eq!(inline_wins.as_deref(), Some("inline-tok"));
+        // --token-file takes precedence over inline --token per ADR 0007
+        let file_wins =
+            resolve_bearer_token(Some(SecretString::from("inline-tok")), Some(&tok_path))
+                .unwrap()
+                .expect("token from file");
+        assert_eq!(file_wins.expose_secret(), "secret-file-token");
 
+        // Inline token works when no --token-file is supplied
+        let inline_only = resolve_bearer_token(Some(SecretString::from("  inline-tok \n")), None)
+            .unwrap()
+            .expect("inline token");
+        assert_eq!(inline_only.expose_secret(), "inline-tok");
+
+        // Empty/whitespace token file is rejected
         let empty_path = dir.path().join("empty");
         std::fs::write(&empty_path, "   \n").unwrap();
         assert!(resolve_bearer_token(None, Some(&empty_path)).is_err());
+
+        // Oversized token file (> DEFAULT_MAX_TOKEN_FILE_BYTES) is rejected
+        let oversized_path = dir.path().join("oversized");
+        let oversized_len =
+            usize::try_from(dtnpm_core::secure_fs::DEFAULT_MAX_TOKEN_FILE_BYTES + 1).unwrap();
+        std::fs::write(&oversized_path, "x".repeat(oversized_len)).unwrap();
+        assert!(resolve_bearer_token(None, Some(&oversized_path)).is_err());
+
+        // Symlinked token file is rejected on Unix
+        #[cfg(unix)]
+        {
+            let link_path = dir.path().join("token-link");
+            std::os::unix::fs::symlink(&tok_path, &link_path).unwrap();
+            assert!(resolve_bearer_token(None, Some(&link_path)).is_err());
+        }
+    }
+
+    #[test]
+    fn test_validate_secret_file_rejects_dir_oversized_and_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(validate_secret_file(dir.path(), "Key file", MAX_CLI_SECRET_FILE_BYTES).is_err());
+
+        let valid = dir.path().join("valid.key");
+        std::fs::write(&valid, b"deadbeef").unwrap();
+        assert!(validate_secret_file(&valid, "Key file", 64).is_ok());
+
+        let big = dir.path().join("big.key");
+        std::fs::write(&big, vec![b'k'; 65]).unwrap();
+        assert!(validate_secret_file(&big, "Key file", 64).is_err());
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.key");
+            std::os::unix::fs::symlink(&valid, &link).unwrap();
+            assert!(validate_secret_file(&link, "Key file", 64).is_err());
+        }
+    }
+
+    #[test]
+    fn test_load_cli_keystore_and_key_reject_symlinks_and_load_regular_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("station.key");
+        std::fs::write(&key_path, "test-secret-material").unwrap();
+
+        let ks_path = dir.path().join("keystore.toml");
+        std::fs::write(
+            &ks_path,
+            "[[keys]]\neid = \"dtn://alice/*\"\nkey_file = \"station.key\"\n",
+        )
+        .unwrap();
+
+        let loaded_key = load_cli_key(None, Some(&key_path), "Signing key file").unwrap();
+        assert_eq!(loaded_key.raw, b"test-secret-material");
+
+        let loaded_ks = load_cli_keystore(Some(&ks_path)).unwrap();
+        let alice: Eid = "dtn://alice/svc".parse().unwrap();
+        assert!(!loaded_ks.find_keys(&alice).is_empty());
+
+        // Oversized key file (> 64 KiB) is rejected atomically.
+        let oversized_key = dir.path().join("oversized.key");
+        std::fs::write(&oversized_key, vec![b'x'; 64 * 1024 + 1]).unwrap();
+        assert!(load_cli_key(None, Some(&oversized_key), "Signing key file").is_err());
+
+        #[cfg(unix)]
+        {
+            let key_link = dir.path().join("key-link.key");
+            std::os::unix::fs::symlink(&key_path, &key_link).unwrap();
+            assert!(load_cli_key(None, Some(&key_link), "Signing key file").is_err());
+
+            let ks_link = dir.path().join("ks-link.toml");
+            std::os::unix::fs::symlink(&ks_path, &ks_link).unwrap();
+            assert!(load_cli_keystore(Some(&ks_link)).is_err());
+        }
     }
 
     #[test]
@@ -294,7 +528,7 @@ mod tests {
             format!("WARNING: Unsigned bundle received from {source}\n")
         );
 
-        // Invalid signature (wrong key) under Warn with verbose = false MUST warn unconditionally.
+        // Invalid signature (wrong key) under Warn with verbose = false MUST drop fail-closed and warn.
         let mut buf = Vec::new();
         let outcome = verify_cli_bundle_with_writer(
             &signed,
@@ -304,12 +538,7 @@ mod tests {
             false,
             &mut buf,
         );
-        assert_eq!(
-            outcome,
-            CliVerifyOutcome::Accept {
-                signature_valid: false
-            }
-        );
+        assert_eq!(outcome, CliVerifyOutcome::Drop);
         let msg = String::from_utf8(buf)?;
         assert!(
             msg.starts_with(&format!(
@@ -340,7 +569,7 @@ mod tests {
             "unexpected missing-key warning: {msg}"
         );
 
-        // Malformed CBOR under Warn with verbose = false MUST warn unconditionally.
+        // Malformed CBOR under Warn with verbose = false MUST drop fail-closed and warn.
         let mut buf = Vec::new();
         let outcome = verify_cli_bundle_with_writer(
             b"not-valid-cbor",
@@ -350,18 +579,36 @@ mod tests {
             false,
             &mut buf,
         );
-        assert_eq!(
-            outcome,
-            CliVerifyOutcome::Accept {
-                signature_valid: false
-            }
-        );
+        assert_eq!(outcome, CliVerifyOutcome::Drop);
         let msg = String::from_utf8(buf)?;
         assert!(
             msg.starts_with(&format!(
                 "WARNING: Signature verification failed for {source}: "
             )),
             "unexpected malformed warning: {msg}"
+        );
+
+        // Security source mismatch under Warn MUST drop fail-closed even if Bob's key is trusted.
+        let bob_secret = "bob-secret-key";
+        let bob_key_mat = load_key(Some(bob_secret), None)?;
+        let bob_eid: Eid = "dtn://bob/svc".parse()?;
+        let (_, spoofed_signed) = sign_bundle(&unsigned, &bob_key_mat, Some(bob_eid))?;
+        let mut bob_ks = KeyStore::empty();
+        bob_ks.add_key("dtn://bob/*", bob_secret.as_bytes());
+        let mut buf = Vec::new();
+        let outcome = verify_cli_bundle_with_writer(
+            &spoofed_signed,
+            &source,
+            &bob_ks,
+            VerifyPolicy::Warn,
+            false,
+            &mut buf,
+        );
+        assert_eq!(outcome, CliVerifyOutcome::Drop);
+        let msg = String::from_utf8(buf)?;
+        assert!(
+            msg.contains("WARNING: Signature verification failed"),
+            "unexpected mismatch warning: {msg}"
         );
 
         // Valid signature under Warn with verbose = false is silent; verbose = true logs success.

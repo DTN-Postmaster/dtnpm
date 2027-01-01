@@ -5,11 +5,12 @@
 //! verification/signing, fine-grained exclusions, and automatic APRS/TREB
 //! reverse-path traceback replies.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use dtnpm_core::atlas::{AtlasDirectory, AtlasWireFormat};
+use dtnpm_core::bounded::BoundedVecDeque;
 use dtnpm_core::mesh_blocks::{apply_reply_routing, derive_reply_routing};
 use dtnpm_core::security::{
     AuthStatus, DirectionalKeyStore, VerifyPolicy, sign_bundle_with_key, verify_parsed_bundle,
@@ -34,7 +35,7 @@ const GLOBAL_RATE_WINDOW: Duration = Duration::from_secs(60);
 
 struct RateLimiterState {
     per_node: HashMap<String, Instant>,
-    global_recent: VecDeque<Instant>,
+    global_recent: BoundedVecDeque<Instant>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,7 +95,7 @@ impl DtnpmAtlasService {
             sink: tokio::sync::RwLock::new(None),
             rate_limit: Mutex::new(RateLimiterState {
                 per_node: HashMap::new(),
-                global_recent: VecDeque::new(),
+                global_recent: BoundedVecDeque::new(GLOBAL_MAX_REPLIES_PER_MIN),
             }),
         }
     }
@@ -105,14 +106,14 @@ impl DtnpmAtlasService {
         let mut guard = self.rate_limit.lock().unwrap_or_else(|e| e.into_inner());
 
         // Prune expired global window timestamps and enforce global amplification cap.
-        while let Some(&front) = guard.global_recent.front() {
+        while let Some(&front) = guard.global_recent.iter().next() {
             if now.saturating_duration_since(front) >= GLOBAL_RATE_WINDOW {
                 guard.global_recent.pop_front();
             } else {
                 break;
             }
         }
-        if guard.global_recent.len() >= GLOBAL_MAX_REPLIES_PER_MIN {
+        if guard.global_recent.len() >= guard.global_recent.capacity() {
             return false;
         }
 
@@ -142,8 +143,7 @@ impl DtnpmAtlasService {
             guard.per_node.insert(node_key.to_string(), now);
         }
 
-        guard.global_recent.push_back(now);
-        true
+        guard.global_recent.push_back_or_drop(now)
     }
 }
 

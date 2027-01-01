@@ -1,16 +1,21 @@
 use bytes::Bytes;
 use clap::Parser;
-use dtnpm_core::cli_security::{KeyStore, VerifyPolicy, load_key};
-use dtnpm_core::resolve_grpc_port;
+use dtnpm_core::bounded::{BoundedSet, BoundedVecDeque};
+use dtnpm_core::cli_security::{KeyStore, VerifyPolicy};
+use dtnpm_core::{ExposeSecret, SecretString, resolve_grpc_port};
 use hardy_bpa::async_trait;
 use hardy_bpa::bpa::BpaRegistration;
 use hardy_bpa::services::{Service as BpaService, ServiceSink, StatusNotify};
 use hardy_bpv7::builder::Builder;
 use hardy_bpv7::creation_timestamp::CreationTimestamp;
 use hardy_bpv7::eid::{Eid, Service};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tokio::sync::OnceCell;
+
+const MAX_TRACKED_PINGS: usize = 10_000;
+const MAX_PATH_HOPS_PER_PING: usize = 64;
+const DEFAULT_MAX_BUNDLE_SIZE_MB: u64 = 16;
 
 /// A Bundle Protocol 7 Ping Utility for Delay Tolerant Networking interacting with Hardy.
 /// Registers as a service on a local Hardy BPA instance via gRPC, sends ping
@@ -94,11 +99,11 @@ struct Args {
 
     /// Inline verification key material (string or hex)
     #[arg(long = "verify-key")]
-    verify_key: Option<String>,
+    verify_key: Option<SecretString>,
 
     /// Path to single verification key file
     #[arg(long = "verify-key-file")]
-    verify_key_file: Option<String>,
+    verify_key_file: Option<std::path::PathBuf>,
 
     /// Verification policy for received bundles (strict, warn, or ignore) (default = "warn")
     #[arg(long = "verify-policy", default_value = "warn")]
@@ -106,19 +111,23 @@ struct Args {
 
     /// Inline key material for bundle signing (string or hex)
     #[arg(long = "sign-key")]
-    sign_key: Option<String>,
+    sign_key: Option<SecretString>,
 
     /// Path to file containing key material for bundle signing
     #[arg(long = "sign-key-file")]
-    sign_key_file: Option<String>,
+    sign_key_file: Option<std::path::PathBuf>,
 
     /// Security Source EID for BPSec BIB (defaults to bundle source EID)
     #[arg(long = "security-source")]
     security_source: Option<String>,
 
+    /// Maximum accepted reply bundle size in MiB before buffering (default = 16, 0 = unlimited)
+    #[arg(long = "max-size-mb", default_value_t = DEFAULT_MAX_BUNDLE_SIZE_MB)]
+    max_size_mb: u64,
+
     /// Optional Bearer authentication token for protected gRPC BPA endpoints
     #[arg(long, env = "DTN_HDY_TOKEN")]
-    token: Option<String>,
+    token: Option<SecretString>,
 
     /// Path to a file containing the Bearer authentication token (0600 recommended)
     #[arg(long = "token-file", value_name = "FILE", env = "DTN_HDY_TOKEN_FILE")]
@@ -143,8 +152,8 @@ struct PingState {
     sum_rtt: std::time::Duration,
     sum_rtt_squared_us: u128,
     sent_times: HashMap<u32, std::time::Instant>,
-    replied: HashSet<u32>,
-    path_hops: HashMap<u32, Vec<PathHop>>,
+    replied: BoundedSet<u32>,
+    path_hops: HashMap<u32, BoundedVecDeque<PathHop>>,
     bundle_id_to_seqno: HashMap<hardy_bpv7::bundle::Id, u32>,
 }
 
@@ -159,6 +168,7 @@ struct PingApp {
     semaphore: Arc<tokio::sync::Semaphore>,
     keystore: KeyStore,
     policy: VerifyPolicy,
+    max_size_bytes: u64,
 }
 
 impl PingApp {
@@ -179,12 +189,14 @@ impl PingApp {
     }
 
     fn print_path(&self, seq_no: u32) {
-        let hops = {
+        let mut hops = {
             let mut s = self
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            s.path_hops.remove(&seq_no).unwrap_or_default()
+            s.path_hops
+                .remove(&seq_no)
+                .unwrap_or_else(|| BoundedVecDeque::new(MAX_PATH_HOPS_PER_PING))
         };
 
         if hops.is_empty() || self.quiet {
@@ -192,7 +204,7 @@ impl PingApp {
         }
 
         // Sort hops by elapsed time
-        let mut sorted_hops = hops;
+        let mut sorted_hops: Vec<PathHop> = hops.drain(..).collect();
         sorted_hops.sort_by_key(|h| h.elapsed);
 
         // Group by node to print unique nodes in order
@@ -252,6 +264,16 @@ impl BpaService for PingApp {
         total_len: u64,
         stream: &mut dyn hardy_bpa::stream::Receiver<hardy_bpa::stream::Segment>,
     ) -> hardy_bpa::services::Result<()> {
+        if self.max_size_bytes > 0 && total_len > self.max_size_bytes {
+            eprintln!(
+                "WARNING: Dropping oversized ping reply ({} bytes > {} byte limit).",
+                total_len, self.max_size_bytes
+            );
+            return Err(hardy_bpa::services::Error::PayloadTooLarge {
+                size: total_len,
+                max: self.max_size_bytes,
+            });
+        }
         let receive_time = std::time::Instant::now();
         let data = hardy_bpa::stream::buffer_stream(stream, total_len).await?;
 
@@ -326,7 +348,7 @@ impl BpaService for PingApp {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             s.received += 1;
-            s.replied.insert(seq_no);
+            s.replied.insert_evicting(seq_no);
             s.sum_rtt += rtt;
             let rtt_us = rtt.as_micros();
             s.sum_rtt_squared_us += rtt_us * rtt_us;
@@ -411,17 +433,20 @@ impl BpaService for PingApp {
                 println!("{output}");
             }
 
-            // Track path hops
+            // Track path hops (bounded per ping to prevent status-report flooding DoS)
             if from.to_string() != local_id {
                 let mut s = self
                     .state
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                s.path_hops.entry(seq_no).or_default().push(PathHop {
-                    node: from.clone(),
-                    elapsed,
-                    kind,
-                });
+                s.path_hops
+                    .entry(seq_no)
+                    .or_insert_with(|| BoundedVecDeque::new(MAX_PATH_HOPS_PER_PING))
+                    .push_back_or_drop(PathHop {
+                        node: from.clone(),
+                        elapsed,
+                        kind,
+                    });
             }
         }
     }
@@ -596,7 +621,7 @@ async fn main() -> anyhow::Result<()> {
     let resolved_token = dtnpm::resolve_bearer_token(args.token, args.token_file.as_deref())?;
     let (remote_bpa, _grpc_guard) = dtnpm_core::create_remote_bpa(
         &grpc_addr,
-        resolved_token.as_deref(),
+        resolved_token.as_ref().map(ExposeSecret::expose_secret),
         args.socket.as_deref(),
     )?;
 
@@ -640,24 +665,29 @@ async fn main() -> anyhow::Result<()> {
         sum_rtt: std::time::Duration::ZERO,
         sum_rtt_squared_us: 0,
         sent_times: HashMap::new(),
-        replied: HashSet::new(),
+        replied: BoundedSet::new(MAX_TRACKED_PINGS),
         path_hops: HashMap::new(),
         bundle_id_to_seqno: HashMap::new(),
     }));
 
     let semaphore = Arc::new(tokio::sync::Semaphore::new(0));
 
-    let mut keystore = KeyStore::load_default_or(args.keystore.as_deref())?;
+    let mut keystore = dtnpm::load_cli_keystore(args.keystore.as_deref())?;
 
     if args.verify_key.is_some() || args.verify_key_file.is_some() {
-        let key_mat = load_key(args.verify_key.as_deref(), args.verify_key_file.as_deref())?;
+        let key_mat = dtnpm::load_cli_key(
+            args.verify_key.as_ref(),
+            args.verify_key_file.as_deref(),
+            "Verification key file",
+        )?;
         keystore.add_key("*", &key_mat.raw);
     }
 
     let key_mat_opt = if args.sign_key.is_some() || args.sign_key_file.is_some() {
-        Some(load_key(
-            args.sign_key.as_deref(),
+        Some(dtnpm::load_cli_key(
+            args.sign_key.as_ref(),
             args.sign_key_file.as_deref(),
+            "Signing key file",
         )?)
     } else {
         None
@@ -676,6 +706,7 @@ async fn main() -> anyhow::Result<()> {
         semaphore: semaphore.clone(),
         keystore,
         policy,
+        max_size_bytes: args.max_size_mb.saturating_mul(1024 * 1024),
     });
 
     // Register service (Hardy gRPC server requires a service_id)
@@ -811,12 +842,10 @@ async fn main() -> anyhow::Result<()> {
                     Ok(bundle_id) => {
                         let mut s = state.lock().unwrap_or_else(|p| p.into_inner());
                         s.sent += 1;
-                        const MAX_TRACKED_PINGS: usize = 10_000;
                         if s.sent_times.len() >= MAX_TRACKED_PINGS {
                             let stale_threshold = seq.saturating_sub(MAX_TRACKED_PINGS as u32);
                             s.sent_times.retain(|&k, _| k > stale_threshold);
                             s.bundle_id_to_seqno.retain(|_, &mut v| v > stale_threshold);
-                            s.replied.retain(|&k| k > stale_threshold);
                             s.path_hops.retain(|&k, _| k > stale_threshold);
                         }
                         s.sent_times.insert(seq, send_time);
@@ -1122,13 +1151,14 @@ mod tests {
                 sum_rtt: std::time::Duration::ZERO,
                 sum_rtt_squared_us: 0,
                 sent_times: HashMap::new(),
-                replied: HashSet::new(),
+                replied: BoundedSet::new(MAX_TRACKED_PINGS),
                 path_hops: HashMap::new(),
                 bundle_id_to_seqno: HashMap::new(),
             })),
             semaphore: Arc::new(tokio::sync::Semaphore::new(0)),
             keystore: KeyStore::empty(),
             policy,
+            max_size_bytes: DEFAULT_MAX_BUNDLE_SIZE_MB * 1024 * 1024,
         }
     }
 
@@ -1181,5 +1211,74 @@ mod tests {
         assert!(String::from_utf8(buf)?.contains("WARNING: Unsigned bundle received from"));
 
         Ok(())
+    }
+
+    #[test]
+    fn test_args_debug_redacts_secrets() {
+        let args = Args::try_parse_from([
+            "dtnping",
+            "dtn://node2/echo",
+            "--token",
+            "ping-secret-token",
+            "--sign-key",
+            "ping-secret-sign",
+            "--verify-key",
+            "ping-secret-verify",
+        ])
+        .unwrap();
+        let dbg = format!("{args:?}");
+        assert!(!dbg.contains("ping-secret-token"));
+        assert!(!dbg.contains("ping-secret-sign"));
+        assert!(!dbg.contains("ping-secret-verify"));
+        assert!(dbg.contains("REDACTED"));
+    }
+
+    struct TrackingRejectStream {
+        recv_called: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait]
+    impl hardy_bpa::stream::Receiver<hardy_bpa::stream::Segment> for TrackingRejectStream {
+        async fn recv(
+            &mut self,
+        ) -> core::result::Result<hardy_bpa::stream::Segment, hardy_bpa::stream::RecvError>
+        {
+            self.recv_called
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            Err(hardy_bpa::stream::RecvError)
+        }
+    }
+
+    #[tokio::test]
+    async fn on_deliver_rejects_oversized_bundle_before_buffering_stream() {
+        let dest: Eid = "dtn://node2/echo".parse().unwrap();
+        let app = make_ping_app(VerifyPolicy::Ignore, false, dest);
+        let recv_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut stream = TrackingRejectStream {
+            recv_called: recv_called.clone(),
+        };
+        let bundle_id = hardy_bpv7::bundle::Id {
+            source: "dtn://node2/echo".parse().unwrap(),
+            timestamp: CreationTimestamp::now(),
+            fragment_info: None,
+        };
+
+        let res = app
+            .on_deliver(
+                &bundle_id,
+                time::OffsetDateTime::now_utc(),
+                128 * 1024 * 1024,
+                &mut stream,
+            )
+            .await;
+
+        assert!(
+            matches!(res, Err(hardy_bpa::services::Error::PayloadTooLarge { .. })),
+            "expected PayloadTooLarge, got {res:?}"
+        );
+        assert!(
+            !recv_called.load(std::sync::atomic::Ordering::SeqCst),
+            "buffer_stream must not pull segments when total_len exceeds limit"
+        );
     }
 }

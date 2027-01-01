@@ -1568,6 +1568,7 @@ async fn test_aprs_kiss_weather_and_telemetry_e2e_persisted_by_mod_senml() {
         web: Some(WebConfig {
             address: format!("127.0.0.1:{web_port}").parse().expect("web addr"),
             static_dir: std::path::PathBuf::from("../dtnpm-web-core/ui/dist"),
+            ..Default::default()
         }),
         clas: vec![ClaConfig {
             name: "aprs0".to_string(),

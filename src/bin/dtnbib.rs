@@ -1,8 +1,8 @@
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use clap::Parser;
-use dtnpm_core::cli_security::{KeyStore, VerifyPolicy, load_key};
-use dtnpm_core::{NoopSenderCla, normalize_eid, resolve_grpc_port};
+use dtnpm_core::cli_security::{KeyStore, VerifyPolicy};
+use dtnpm_core::{ExposeSecret, NoopSenderCla, SecretString, normalize_eid, resolve_grpc_port};
 use hardy_bpa::async_trait;
 use hardy_bpa::bpa::BpaRegistration;
 use hardy_bpa::services::{Service as BpaService, ServiceSink};
@@ -12,6 +12,8 @@ use hardy_bpv7::{
 };
 use std::sync::Arc;
 use tokio::sync::OnceCell;
+
+const DEFAULT_MAX_BUNDLE_SIZE_MB: u64 = 64;
 
 /// Receive and decapsulate BIBE bundles, optionally rewriting EID aliases and preserving signatures.
 #[derive(Parser, Debug)]
@@ -36,11 +38,11 @@ struct Args {
 
     /// Inline verification key (string or hex)
     #[arg(long)]
-    verify_key: Option<String>,
+    verify_key: Option<SecretString>,
 
     /// Path to file containing verification key material
     #[arg(long)]
-    verify_key_file: Option<String>,
+    verify_key_file: Option<std::path::PathBuf>,
 
     /// Verification policy for inner bundle signature (strict, warn, ignore)
     #[arg(long = "verify-policy", value_enum, default_value_t = VerifyPolicy::Warn)]
@@ -48,15 +50,19 @@ struct Args {
 
     /// Inline key material for signing the re-injected inner bundle (string or hex)
     #[arg(long = "sign-key")]
-    sign_key: Option<String>,
+    sign_key: Option<SecretString>,
 
     /// Path to file containing key material for signing the re-injected inner bundle
     #[arg(long = "sign-key-file")]
-    sign_key_file: Option<String>,
+    sign_key_file: Option<std::path::PathBuf>,
 
     /// Security Source EID for the new BPSec signature (defaults to local node EID)
     #[arg(long = "security-source")]
     security_source: Option<String>,
+
+    /// Maximum accepted outer bundle size in MiB before buffering (default = 64, 0 = unlimited)
+    #[arg(long = "max-size-mb", default_value_t = DEFAULT_MAX_BUNDLE_SIZE_MB)]
+    max_size_mb: u64,
 
     /// Enable verbose logging to stderr
     #[arg(short, long)]
@@ -72,10 +78,10 @@ struct Args {
 
     /// Optional Bearer authentication token for protected gRPC BPA endpoints
     #[arg(long, env = "DTN_HDY_TOKEN")]
-    token: Option<String>,
+    token: Option<SecretString>,
 
     /// Path to a file containing the Bearer authentication token (0600 recommended)
-    #[arg(long = "token-file", value_name = "FILE")]
+    #[arg(long = "token-file", value_name = "FILE", env = "DTN_HDY_TOKEN_FILE")]
     token_file: Option<std::path::PathBuf>,
 
     /// Optional Unix Domain Socket path for connecting to a protected local BPA
@@ -92,9 +98,10 @@ struct BibService {
     keystore: KeyStore,
     policy: VerifyPolicy,
     verbose: bool,
-    sign_key: Option<String>,
-    sign_key_file: Option<String>,
+    sign_key: Option<SecretString>,
+    sign_key_file: Option<std::path::PathBuf>,
     security_source: Option<String>,
+    max_size_bytes: u64,
 }
 
 impl BibService {
@@ -177,6 +184,45 @@ impl BibService {
         Ok(inner_bundle_bytes)
     }
 
+    fn select_keystore_resign_key(
+        &self,
+        inner_parsed: &hardy_bpv7::parse::Parsed,
+        is_signature_valid: bool,
+    ) -> Option<dtnpm_core::cli_security::KeyMaterial> {
+        if !is_signature_valid {
+            return None;
+        }
+        if !payload_bib_security_source_matches(inner_parsed) {
+            eprintln!(
+                "WARNING: Refusing to re-sign inner bundle from {} with keystore key: payload BIB security_source does not match primary source.",
+                inner_parsed.bundle.primary.id.source
+            );
+            return None;
+        }
+        let matching_keys = self
+            .keystore
+            .find_keys(&inner_parsed.bundle.primary.id.source);
+        if let Some(key) = matching_keys.first() {
+            if let hardy_bpv7::bpsec::key::Type::OctetSequence { key } = &key.key_type {
+                if self.verbose {
+                    eprintln!(
+                        "Found matching key for original sender {} in keystore. Using it to re-sign.",
+                        inner_parsed.bundle.primary.id.source
+                    );
+                }
+                return Some(dtnpm_core::cli_security::KeyMaterial {
+                    raw: key.expose_secret().to_vec(),
+                });
+            }
+        } else if self.verbose {
+            eprintln!(
+                "WARNING: No matching key for original sender {} found in keystore to re-sign inner bundle.",
+                inner_parsed.bundle.primary.id.source
+            );
+        }
+        None
+    }
+
     fn rewrite_eid(&self, eid: &Eid) -> Result<(Eid, bool), anyhow::Error> {
         let eid_str = eid.to_string();
         for (alias, local) in &self.alias_mappings {
@@ -211,6 +257,16 @@ impl BpaService for BibService {
         total_len: u64,
         stream: &mut dyn hardy_bpa::stream::Receiver<hardy_bpa::stream::Segment>,
     ) -> hardy_bpa::services::Result<()> {
+        if self.max_size_bytes > 0 && total_len > self.max_size_bytes {
+            eprintln!(
+                "WARNING: Dropping oversized outer bundle ({} bytes > {} byte limit).",
+                total_len, self.max_size_bytes
+            );
+            return Err(hardy_bpa::services::Error::PayloadTooLarge {
+                size: total_len,
+                max: self.max_size_bytes,
+            });
+        }
         let data = hardy_bpa::stream::buffer_stream(stream, total_len).await?;
         if self.verbose {
             eprintln!("Received outer bundle CBOR of size {} bytes.", data.len());
@@ -340,7 +396,7 @@ impl BpaService for BibService {
                 rewritten_dest.clone(),
             )
             .with_lifetime(inner_parsed.bundle.primary.lifetime)
-            .with_flags(inner_parsed.bundle.primary.flags)
+            .with_flags(inner_parsed.bundle.primary.flags.clone())
             .with_payload(std::borrow::Cow::Borrowed(inner_payload))
             .build(inner_parsed.bundle.primary.id.timestamp.clone())
             {
@@ -357,7 +413,11 @@ impl BpaService for BibService {
             if is_signature_valid {
                 if self.sign_key.is_some() || self.sign_key_file.is_some() {
                     // Specific key provided via CLI
-                    match load_key(self.sign_key.as_deref(), self.sign_key_file.as_deref()) {
+                    match dtnpm::load_cli_key(
+                        self.sign_key.as_ref(),
+                        self.sign_key_file.as_deref(),
+                        "Signing key file",
+                    ) {
                         Ok(k) => key_to_use = Some(k),
                         Err(e) => {
                             eprintln!("ERROR: Failed to load sign-key: {}", e);
@@ -365,28 +425,8 @@ impl BpaService for BibService {
                         }
                     }
                 } else {
-                    // Find key matching original sender in keystore
-                    let matching_keys = self
-                        .keystore
-                        .find_keys(&inner_parsed.bundle.primary.id.source);
-                    if let Some(key) = matching_keys.first() {
-                        if let hardy_bpv7::bpsec::key::Type::OctetSequence { key } = &key.key_type {
-                            key_to_use = Some(dtnpm_core::cli_security::KeyMaterial {
-                                raw: key.expose_secret().to_vec(),
-                            });
-                            if self.verbose {
-                                eprintln!(
-                                    "Found matching key for original sender {} in keystore. Using it to re-sign.",
-                                    inner_parsed.bundle.primary.id.source
-                                );
-                            }
-                        }
-                    } else if self.verbose {
-                        eprintln!(
-                            "WARNING: No matching key for original sender {} found in keystore to re-sign inner bundle.",
-                            inner_parsed.bundle.primary.id.source
-                        );
-                    }
+                    // Find key matching original sender in keystore (only when security_source matches primary.id.source)
+                    key_to_use = self.select_keystore_resign_key(&inner_parsed, is_signature_valid);
                 }
             }
 
@@ -471,6 +511,25 @@ fn is_local_destination(dest: &Eid, local: &Eid) -> bool {
     }
 }
 
+/// Returns `true` iff `parsed` contains at least one BPSec BIB targeting payload block `#1`
+/// and every payload BIB's `security_source` belongs to the same node authority as
+/// `bundle.primary.id.source`.
+fn payload_bib_security_source_matches(parsed: &hardy_bpv7::parse::Parsed) -> bool {
+    let Some(primary_node) = eid_node_id(&parsed.bundle.primary.id.source) else {
+        return false;
+    };
+    let mut has_payload_bib = false;
+    for ops in parsed.bibs.values() {
+        if ops.operations().contains_key(&1) {
+            has_payload_bib = true;
+            if eid_node_id(ops.source()) != Some(primary_node.clone()) {
+                return false;
+            }
+        }
+    }
+    has_payload_bib
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
@@ -493,7 +552,7 @@ async fn main() -> anyhow::Result<()> {
     let resolved_token = dtnpm::resolve_bearer_token(args.token, args.token_file.as_deref())?;
     let (remote_bpa, _grpc_guard) = dtnpm_core::create_remote_bpa(
         &grpc_addr,
-        resolved_token.as_deref(),
+        resolved_token.as_ref().map(ExposeSecret::expose_secret),
         args.socket.as_deref(),
     )?;
     let sender_cla = Arc::new(NoopSenderCla::default());
@@ -582,11 +641,23 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    let mut keystore = KeyStore::load_default_or(args.keystore.as_deref())?;
+    let mut keystore = dtnpm::load_cli_keystore(args.keystore.as_deref())?;
 
     if args.verify_key.is_some() || args.verify_key_file.is_some() {
-        let key_mat = load_key(args.verify_key.as_deref(), args.verify_key_file.as_deref())?;
+        let key_mat = dtnpm::load_cli_key(
+            args.verify_key.as_ref(),
+            args.verify_key_file.as_deref(),
+            "Verification key file",
+        )?;
         keystore.add_key("*", &key_mat.raw);
+    }
+
+    if let Some(ref sign_key_file) = args.sign_key_file {
+        dtnpm::validate_secret_file(
+            sign_key_file,
+            "Signing key file",
+            dtnpm::MAX_CLI_SECRET_FILE_BYTES,
+        )?;
     }
 
     let service = Arc::new(BibService {
@@ -601,6 +672,7 @@ async fn main() -> anyhow::Result<()> {
         sign_key: args.sign_key,
         sign_key_file: args.sign_key_file,
         security_source: args.security_source,
+        max_size_bytes: args.max_size_mb.saturating_mul(1024 * 1024),
     });
 
     let service_id = if let Ok(num) = args.service.parse::<u32>() {
@@ -691,6 +763,7 @@ mod tests {
             sign_key: None,
             sign_key_file: None,
             security_source: None,
+            max_size_bytes: DEFAULT_MAX_BUNDLE_SIZE_MB * 1024 * 1024,
         };
 
         let parsed_bytes = service.parse_bibe_pdu(&bibe_pdu_bytes).unwrap();
@@ -730,6 +803,7 @@ mod tests {
             sign_key: None,
             sign_key_file: None,
             security_source: None,
+            max_size_bytes: DEFAULT_MAX_BUNDLE_SIZE_MB * 1024 * 1024,
         }
     }
 
@@ -751,7 +825,7 @@ mod tests {
             .map_err(|e| anyhow::anyhow!("failed to build bundle: {e}"))?;
 
         let secret = "bib-test-secret";
-        let key_mat = load_key(Some(secret), None)?;
+        let key_mat = dtnpm_core::cli_security::load_key(Some(secret), None)?;
         let (_, signed) = dtnpm_core::cli_security::sign_bundle(&unsigned, &key_mat, None)?;
         let mut ks = KeyStore::empty();
         ks.add_key("dtn://node1/*", secret.as_bytes());
@@ -801,5 +875,118 @@ mod tests {
         assert!(String::from_utf8(buf)?.contains("WARNING: Unsigned bundle received from"));
 
         Ok(())
+    }
+
+    #[test]
+    fn test_select_keystore_resign_key_requires_security_source_concordance() -> anyhow::Result<()>
+    {
+        use hardy_bpv7::creation_timestamp::CreationTimestamp;
+        use std::time::Duration;
+
+        let local: Eid = "dtn://node2/".parse()?;
+        let alice: Eid = "dtn://alice/sender".parse()?;
+        let bob: Eid = "dtn://bob/signer".parse()?;
+        let dest: Eid = "dtn://alias/incoming".parse()?;
+
+        let (_, unsigned) = Builder::new(alice.clone(), dest)
+            .with_payload(b"alias-rewrite-payload".to_vec().into())
+            .with_lifetime(Duration::from_secs(60))
+            .build(CreationTimestamp::now())
+            .map_err(|e| anyhow::anyhow!("failed to build bundle: {e}"))?;
+
+        let alice_secret = "alice-shared-secret";
+        let bob_secret = "bob-shared-secret";
+        let alice_key = dtnpm_core::cli_security::load_key(Some(alice_secret), None)?;
+        let bob_key = dtnpm_core::cli_security::load_key(Some(bob_secret), None)?;
+
+        let (_, valid_alice_signed) =
+            dtnpm_core::cli_security::sign_bundle(&unsigned, &alice_key, Some(alice.clone()))?;
+        let (_, spoofed_bob_signed) =
+            dtnpm_core::cli_security::sign_bundle(&unsigned, &bob_key, Some(bob))?;
+
+        let mut ks = KeyStore::empty();
+        ks.add_key("dtn://alice/*", alice_secret.as_bytes());
+        ks.add_key("dtn://bob/*", bob_secret.as_bytes());
+
+        let svc = make_bib_service(VerifyPolicy::Warn, false, ks, local);
+
+        // Concordant payload BIB (security_source node == primary.id.source node): allowed to re-sign.
+        let valid_parsed = hardy_bpv7::parse::parse(Bytes::from(valid_alice_signed))
+            .map_err(|e| anyhow::anyhow!("parse valid: {e}"))?;
+        let resign_ok = svc.select_keystore_resign_key(&valid_parsed, true);
+        assert_eq!(
+            resign_ok.map(|k| k.raw),
+            Some(alice_secret.as_bytes().to_vec())
+        );
+
+        // Mismatched security_source (bob signing alice's bundle): MUST refuse keystore re-signing
+        // even if caller passed is_signature_valid = true.
+        let spoofed_parsed = hardy_bpv7::parse::parse(Bytes::from(spoofed_bob_signed))
+            .map_err(|e| anyhow::anyhow!("parse spoofed: {e}"))?;
+        assert!(
+            svc.select_keystore_resign_key(&spoofed_parsed, true)
+                .is_none(),
+            "dtnbib must never re-sign with alice's keystore key when security_source != primary.id.source"
+        );
+
+        // Unsigned bundle: MUST refuse keystore re-signing even if caller passed is_signature_valid = true.
+        let unsigned_parsed = hardy_bpv7::parse::parse(Bytes::from(unsigned.into_vec()))
+            .map_err(|e| anyhow::anyhow!("parse unsigned: {e}"))?;
+        assert!(
+            svc.select_keystore_resign_key(&unsigned_parsed, true)
+                .is_none(),
+            "dtnbib must not re-sign when no payload BIB exists"
+        );
+
+        Ok(())
+    }
+
+    struct TrackingRejectStream {
+        recv_called: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait]
+    impl hardy_bpa::stream::Receiver<hardy_bpa::stream::Segment> for TrackingRejectStream {
+        async fn recv(
+            &mut self,
+        ) -> core::result::Result<hardy_bpa::stream::Segment, hardy_bpa::stream::RecvError>
+        {
+            self.recv_called
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            Err(hardy_bpa::stream::RecvError)
+        }
+    }
+
+    #[tokio::test]
+    async fn on_deliver_rejects_oversized_bundle_before_buffering_stream() {
+        let local: Eid = "dtn://node2/".parse().unwrap();
+        let svc = make_bib_service(VerifyPolicy::Ignore, false, KeyStore::empty(), local);
+        let recv_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut stream = TrackingRejectStream {
+            recv_called: recv_called.clone(),
+        };
+        let bundle_id = hardy_bpv7::bundle::Id {
+            source: "dtn://node1/sender".parse().unwrap(),
+            timestamp: hardy_bpv7::creation_timestamp::CreationTimestamp::now(),
+            fragment_info: None,
+        };
+
+        let res = svc
+            .on_deliver(
+                &bundle_id,
+                time::OffsetDateTime::now_utc(),
+                128 * 1024 * 1024,
+                &mut stream,
+            )
+            .await;
+
+        assert!(
+            matches!(res, Err(hardy_bpa::services::Error::PayloadTooLarge { .. })),
+            "expected PayloadTooLarge, got {res:?}"
+        );
+        assert!(
+            !recv_called.load(std::sync::atomic::Ordering::SeqCst),
+            "buffer_stream must not pull segments when total_len exceeds limit"
+        );
     }
 }

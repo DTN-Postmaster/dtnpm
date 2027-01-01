@@ -77,6 +77,7 @@ async fn test_active_services_tracking_and_grpc_lifecycle() {
         web: Some(dtnpm::config::WebConfig {
             address: "127.0.0.1:8888".parse().unwrap(),
             static_dir: std::path::PathBuf::from("../dtnpm-web-core/ui/dist"),
+            ..Default::default()
         }),
         ..Default::default()
     };
@@ -200,6 +201,7 @@ async fn test_log_buffer_endpoint_and_sse_events() {
         web: Some(dtnpm::config::WebConfig {
             address: "127.0.0.1:8889".parse().unwrap(),
             static_dir: std::path::PathBuf::from("../dtnpm-web-core/ui/dist"),
+            ..Default::default()
         }),
         ..Default::default()
     };
@@ -304,6 +306,7 @@ async fn test_dtnsend_cla_outbound_chat_mirrors_into_chat_ui() {
         web: Some(dtnpm::config::WebConfig {
             address: "127.0.0.1:8890".parse().unwrap(),
             static_dir: std::path::PathBuf::from("../dtnpm-web-core/ui/dist"),
+            ..Default::default()
         }),
         ..Default::default()
     };

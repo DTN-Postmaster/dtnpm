@@ -419,6 +419,8 @@ async fn test_four_station_chain_route_free_dtntrigger_reply() {
                 &grpc_d.to_string(),
                 "-e",
                 "responder",
+                "--verify-policy",
+                "warn",
                 "-c",
                 script_path.to_str().expect("utf8 script path"),
             ])
